@@ -21,3 +21,16 @@ devtools/
 Thumbs.db
 *.log
 npm-debug.log*
+
+# AI provider credentials (never commit)
+data/ai-config.json
+
+# runtime workspace materialisation for shell tools
+data/workspaces/
+
+# Rust backend build artifacts
+backend/target/
+
+# runtime account store + session secret (never commit)
+data/users.json
+data/session-secret

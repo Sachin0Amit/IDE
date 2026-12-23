@@ -10,7 +10,7 @@ const SYM_ICON = {
 };
 
 // Breadcrumbs: room › path segments › enclosing symbols. Click to navigate.
-export default function Breadcrumbs({ roomName, path, symbols, cursorLine, onJump, onPickFile, files }) {
+export default function Breadcrumbs({ roomName, path, symbols, cursorLine, onJump, onPickFile, files, presence }) {
   if (!path || path.startsWith('~')) return <div className="breadcrumbs" />;
   const segs = path.split('/');
   const inScope = symbols.filter((s) => s.line <= cursorLine);
@@ -45,6 +45,7 @@ export default function Breadcrumbs({ roomName, path, symbols, cursorLine, onJum
           </span>
         </>
       ) : null}
+      {presence}
     </div>
   );
 }

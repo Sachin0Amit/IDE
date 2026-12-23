@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import { FileChip, IconPlay, IconPlayCircle, IconStop, IconRestart, IconBraces } from './Icons.jsx';
 
-const RUNNABLE = /\.(js|mjs|cjs|py)$/i;
+const RUNNABLE = /\.(js|mjs|cjs|py|rs|c|cpp|cc|cxx|pl)$/i;
 
 // Run & Debug view: launch the active file (F5), runnable file list with
 // per-file run buttons, and the shared run history.
@@ -34,8 +34,8 @@ export default function RunView({ files, activeFile, onRun, execs, onOpenOutput 
           </button>
         </div>
         <div style={{ fontSize: 11.5, color: 'var(--text-faint)', lineHeight: 1.6 }}>
-          Files execute in an isolated sandbox with a 10s timeout. Output streams to every
-          peer in the room in real time.
+          Files execute in an isolated sandbox with a 10s timeout (per stage for
+          compiled languages). Output streams to every peer in the room in real time.
         </div>
       </div>
 
@@ -51,7 +51,7 @@ export default function RunView({ files, activeFile, onRun, execs, onOpenOutput 
               </button>
             </div>
           ))}
-          {runnable.length === 0 ? <div className="view-empty">Create a .js or .py file to run it.</div> : null}
+          {runnable.length === 0 ? <div className="view-empty">Create a .js, .py or .rs file to run it.</div> : null}
         </div>
 
         <div className="view-section open" style={{ marginTop: 10 }}>

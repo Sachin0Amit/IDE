@@ -1,19 +1,24 @@
 'use client';
 
 import {
-  IconCloud, IconGitBranch, IconErrorCircle, IconWarn, IconBell, IconSync, IconSparkle,
+  IconCloud, IconGitBranch, IconErrorCircle, IconWarn, IconBell, IconSync, IconSparkle, IconUsers, IconMic,
 } from './Icons.jsx';
+import PeerAvatar from './PeerAvatar';
 
-// Full VS Code status bar: remote, branch, problems, cursor, selection,
-// indentation, encoding, EOL, language, peers, agent, notifications.
+// Status bar: room, branch, problems, agent state, live collaboration
+// presence, cursor position, language and the simulated-peers switch.
 export default function StatusBar({
   roomName, status, dirtyCount, problems, cursor, selection, language, tabSize,
   peers, aiPeer, agentBusy, agentStatus, autoReply, notifCount,
+  liveCount = 0, demoActive = false, onToggleDemo, selfId, agentCount = 0,
+  voice, onJoinVoice, accountName = null, onOpenLogin,
   onCopyLink, onOpenScm, onOpenProblems, onCycleTabSize, onToggleAutoReply, onToggleAgent, onBell, onOpenPalette,
 }) {
   const errors = problems.filter((p) => p.severity !== 'warning').length;
   const warnings = problems.filter((p) => p.severity === 'warning').length;
   const humanPeers = peers.filter((p) => !p.ai);
+  const others = humanPeers.filter((p) => p.clientId !== selfId);
+  const total = others.length + (aiPeer ? 1 : 0);
 
   return (
     <footer className="statusbar">
@@ -35,18 +40,45 @@ export default function StatusBar({
         </button>
         <button className={`sb-item ${agentBusy ? 'busy' : ''}`} title="AI agent" onClick={onToggleAgent}>
           <IconSparkle width={13} height={13} />
-          {agentBusy ? (agentStatus || 'working…') : `agent ${autoReply ? 'auto' : 'manual'}`}
+          {agentBusy ? (agentStatus || 'working…') : `${agentCount || 0} agent${agentCount === 1 ? '' : 's'}`}
+        </button>
+        <span className="live-pill" title={`${liveCount} attributed change${liveCount === 1 ? '' : 's'} this session`}>
+          <span className="pulse" />LIVE{liveCount > 0 ? ` ${liveCount}` : ''}
+        </span>
+        {voice?.joined ? (
+          <span className="sb-item" style={{ color: 'var(--ok)' }} title={`${(voice.peers?.length || 0) + 1} on call`}>
+            <IconMic width={13} height={13} /> on call
+          </span>
+        ) : (
+          <button className="sb-item" title="Join the room voice call" onClick={onJoinVoice}>
+            <IconMic width={13} height={13} /> {voice?.peers?.length ? `join voice (${voice.peers.length})` : 'join voice'}
+          </button>
+        )}
+        <button
+          className="sb-item"
+          title={accountName ? `Signed in as ${accountName}` : 'Sign in to keep your identity across rooms'}
+          onClick={accountName ? undefined : onOpenLogin}
+          style={accountName ? { color: 'var(--accent)' } : undefined}
+        >
+          {accountName ? `${accountName}` : 'sign in'}
+        </button>
+        <button
+          className={`demo-toggle ${demoActive ? 'on' : ''}`}
+          title="Simulated peers: real Yjs peers that type into the workspace so you can watch live collaboration in one tab"
+          onClick={() => onToggleDemo?.(!demoActive)}
+        >
+          <IconUsers width={12} height={12} />
+          {demoActive ? 'Simulate peers: on' : 'Simulate peers'}
         </button>
       </div>
 
       <div className="sb-right">
-        <span className="sb-item sb-avatars" title={`${humanPeers.length + (aiPeer ? 1 : 0)} peers in this room`}>
-          {aiPeer ? <span className="sb-avatar ai" title="AI Agent">AI</span> : null}
-          {humanPeers.slice(0, 5).map((p) => (
-            <span key={p.clientId} className="sb-avatar" style={{ background: p.color }} title={p.name}>
-              {(p.name || '?').slice(0, 2).toUpperCase()}
-            </span>
+        <span className="sb-item sb-avatars" title={`${total} peer${total === 1 ? '' : 's'} in this room`}>
+          {aiPeer ? <PeerAvatar name="AI" color="#f5a524" ai size="sm" title="AI Agent — live peer" /> : null}
+          {others.slice(0, 5).map((p) => (
+            <PeerAvatar key={p.clientId} name={p.name} color={p.color} size="sm" title={p.name} />
           ))}
+          {others.length === 0 && !aiPeer ? <PeerAvatar name={peers.find((p) => p.clientId === selfId)?.name || 'You'} color={peers.find((p) => p.clientId === selfId)?.color || '#7c6bff'} size="sm" title="You" /> : null}
         </span>
         {selection ? <span className="sb-item">{selection.lines} selected ({selection.chars} chars)</span> : null}
         <span className="sb-item" title="Go to line (Ctrl+G)">Ln {cursor.line}, Col {cursor.col}</span>

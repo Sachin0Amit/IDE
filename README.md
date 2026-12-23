@@ -4,7 +4,73 @@
 
 Open the same room URL in two tabs (or on your phone) and every keystroke, cursor and selection syncs live through a Yjs CRDT. An AI agent joins as a visible peer, edits files with its own cursor, runs the code in a sandbox, and files its changes for your review.
 
-![CloudStudio IDE](https://img.shields.io/badge/stack-Next.js%2016%20%2B%20Node%20%2B%20Yjs-007acc)
+The interface is a quiet, professional workbench: flat surfaces, hairline borders, a single accent, and colour reserved for people, change and state.
+
+## See the collaboration, not just the text
+
+Every edit is attributed to its author — human or AI — and visualised in four places at once:
+
+| Surface | What you see |
+| --- | --- |
+| **Editor** | Remote carets with name labels, selections tinted in the author's colour, and the lines a peer just changed lit up in that colour with a name chip |
+| **Presence rail** | Avatars of everyone in the open file, with their current line, plus one-click **Follow** to jump to a peer's cursor |
+| **Explorer & tabs** | A small avatar on every file someone else has open, so you can see where the room is working |
+| **Live panel** | A real-time feed of every change — *who*, *which file*, *which line*, +/− — filterable to people or the AI agent |
+
+The **AI agent** is a first-class peer: it has a gold avatar, a visible cursor, per-line change highlights in gold, a floating "AI Agent is working" chip, and its tool calls (`write_file`, `edit_file`, `run_file`) stream into the same live feed.
+
+**Simulate peers** (status bar, or the Welcome page) spawns real Yjs peers on the server — Nova, Kai and Mira — each with its own client id, cursor and typing rhythm. It is the fastest way to watch multi-user editing in a single tab; it uses exactly the same pipeline as a second browser.
+
+## AI hub — many models, many agents, one workspace
+
+The agent panel is a **model router**, not a single hardcoded assistant:
+
+- **Providers**: OpenAI, Anthropic, Gemini, DeepSeek, Groq, OpenRouter, Ollama and Z.AI. Any OpenAI-compatible endpoint (LM Studio, vLLM, a local proxy) works by setting its base URL. Keys are stored server-side in `data/ai-config.json` (gitignored) and never sent to other peers.
+- **Multiple agents at once**: type a task, press **Run**, and a new agent joins the room with its own name, colour and cursor. Spawn several and watch them work on different files simultaneously — each edit is attributed to its agent in the Live feed, the editor highlights and the explorer avatars.
+- **Real tools**: `write_file`, `edit_file`, `read_file`, `list_files`, `delete_file`, `run_file` (sandboxed JS/Python), `run_command` (shell in the room's workspace) and `local_exec` (your machine, through the bridge).
+- **Ask mode** routes the same workspace to any configured model without letting it edit.
+
+### The agent drives the IDE itself
+
+Agents are not limited to editing files. They can operate the workbench the way you would:
+
+| Tool | What the human sees |
+| --- | --- |
+| `open_file {path, line}` | the file opens and the editor scrolls to the line |
+| `set_cursor {path, line}` | the agent's own coloured cursor moves there; you can follow it |
+| `insert_at_cursor` | text appears at the agent's cursor |
+| `terminal {cmd}` | the command and its output appear in the shared Terminal panel |
+| `open_panel {tab}` | Live / Terminal / Output / Problems / Diff / Replay opens |
+| `annotate {path, line, text}` | a callout is pinned on that line (like a screen annotation) |
+| `notify {text}` | a notification toast |
+| `checkpoint {label}` | a workspace checkpoint is saved |
+| `search_replace` | a project-wide replace |
+
+A **cloud-cursor lane** above the editor shows every agent in the room, which file it is in and whether it is working — click it to jump to the agent's cursor. Agents type their edits at a configurable pace (deliberate / balanced / fast) so you can watch them work.
+
+### Safety
+
+- **Approval gates**: deleting a file, running a shell command or touching your machine through the bridge pauses for an Approve/Deny card. Set the policy to *Ask* or *Allow automatically* in Settings → Agents.
+- **Stop**: the stop button on each agent row, or press **Esc twice** to interrupt every running agent.
+- **Fallback**: if a provider is rate-limited or down, the room automatically retries on the next enabled provider.
+
+### Accessibility
+
+Reduce motion, high contrast, larger interface text, always-on cursor labels and a visible keyboard focus ring — all in Settings → Accessibility, all applied instantly.
+
+### Work on your own machine
+
+The IDE server cannot see your disk. Run the bridge on your computer:
+
+```bash
+node bridge/local-bridge.mjs --dir ~/code/my-app --room studio
+# or against a remote deployment:
+node bridge/local-bridge.mjs --dir . --room studio --url wss://your-ide.example.com
+```
+
+Once connected, the agent panel shows **Local bridge connected**, and an agent can use `local_exec` to read, write and run commands inside that directory — and only that directory. Combine it with several agents to have one write tests while another refactors, all on your real project.
+
+![CloudStudio IDE](https://img.shields.io/badge/stack-Next.js%2016%20%2B%20Rust%20%2B%20Yjs-007acc)
 
 ## The workbench
 
@@ -13,7 +79,7 @@ Open the same room URL in two tabs (or on your phone) and every keystroke, curso
 | **Title bar** | Full menu system (File, Edit, Selection, View, Go, Run, Terminal, Help), room quick-switcher, connection status, layout toggles |
 | **Activity bar** | Explorer, Search, Source Control, Run & Debug, Extensions, Timeline, Agent Manager, account, settings |
 | **Explorer** | Folder tree with collapsible directories, **Open Editors** section, live **Outline** (symbols) of the active file, new file/folder, rename (F2), download, delete, context menus |
-| **Editor** | CodeMirror 6 with syntax highlighting for JS/TS/JSX/Python/HTML/CSS/JSON/Markdown, **canvas minimap** with click-drag scrolling, code folding, autocomplete, bracket matching, auto-close, active-line highlight, find & replace (Ctrl+F), word wrap, configurable font size / tab size / line numbers |
+| **Editor** | CodeMirror 6 with syntax highlighting for JS/TS/JSX/Python/HTML/CSS/JSON/Markdown, **canvas minimap** with click-drag scrolling, code folding, autocomplete, bracket matching, auto-close, active-line highlight, find & replace (Ctrl+F), word wrap, configurable font size / tab size / line numbers, **live per-author change highlights** |
 | **Tabs** | Multiple tabs, dirty indicators, **drag-to-reorder**, middle-click close, close-others/all, per-group tab strips |
 | **Editor groups** | **Split editor** (Ctrl+\\) side-by-side, "Open to the side", independent tab sets per group |
 | **Breadcrumbs** | Room › path segments › enclosing symbol chain (functions/classes), click to jump |
@@ -28,52 +94,104 @@ Open the same room URL in two tabs (or on your phone) and every keystroke, curso
 | **Diff** | Live LCS line diff of the workspace against any checkpoint |
 | **Replay** | Scrub the full session — every edit, chat, run and AI action — and reconstruct the workspace at any point in time |
 | **Agent panel** | Chat with the AI peer, **Agent mode** (edits files + runs code) or **Ask mode** (read-only), auto-reply toggle, quick prompts, active-file context chip, live status |
-| **Status bar** | Room, branch, change count, errors/warnings, cursor position, selection size, indentation (click to cycle), encoding, EOL, language, peers' avatars, notifications |
+| **Live panel** | Attributed activity feed for every peer and the AI: file, line, +/−, click to jump; filter by people or agent |
+| **Status bar** | Room, branch, change count, errors/warnings, agent state, LIVE change counter, **Simulate peers** switch, cursor position, selection size, indentation (click to cycle), encoding, EOL, language, peers' avatars, notifications |
 | **Themes** | Dark+ (default), Light+, Monokai, Solarized Dark, GitHub Dark — full workbench + syntax + minimap, switchable from the palette, Settings or Extensions |
 | **Extras** | Zen mode (Ctrl+K Z), resizable sidebar & panel, notification center, Welcome page, mobile-responsive layout, persistent settings (localStorage) |
 
 ## Collaboration model
 
 - **Yjs CRDT** documents per file — offline-tolerant, order-free merging; no "locking", everyone edits everywhere
-- **Custom WebSocket hub** with a proper two-step state-vector handshake (no echo, no duplication)
+- **Rust WebSocket hub** with a proper two-step state-vector handshake (no echo, no duplication) and a stale-struct guard that rejects documents pushed by pages left over from a previous server incarnation
 - **Awareness protocol** for multi-cursor presence: colored carets with name labels, selections, and per-peer active file
-- **Room-scoped persistence**: files, chat, checkpoints and a JSONL event log on the server
+- **Room-scoped persistence**: files, chat, checkpoints and a JSONL event log on the server (same on-disk format the Node server used, so rooms survive upgrades)
 - The **AI agent** connects like any other peer (its cursor is visible), plans with an LLM, and applies changes through the same CRDT — so its typing streams live to everyone
 
 ## Architecture
 
+The backend is a single Rust binary (axum + tokio + `yrs` CRDT) that serves everything on one port: the static frontend, the REST API and the WebSocket hub. The Node server it replaces is still in the repo as a fallback.
+
 ```
 cloudstudio/
-├── server.mjs            # custom Node server: HTTP + WebSocket + Next.js handler
-├── server/
-│   ├── rooms.mjs         # Yjs rooms, seed files, checkpoints, JSONL event log
-│   ├── ws.mjs            # WebSocket hub: Y updates, awareness, chat, presence
-│   ├── runner.mjs        # sandboxed execution + syntax checking
-│   ├── agent.mjs         # AI agent turn loop (LLM + tools: write/edit/run)
-│   ├── terminal.mjs      # virtual terminal commands (incl. git status/log)
-│   └── api.mjs           # REST endpoints (run, check, checkpoint, replay…)
-├── app/                  # Next.js App Router (page, layout, globals.css)
-├── components/           # the workbench: TitleBar, ActivityBar, ExplorerView,
-│                         # ScmView, RunView, ExtensionsView, TabBar, Editor,
-│                         # Minimap, CommandPalette, StatusBar, ChatPanel, …
-└── lib/                  # useRoom (CRDT client + presence), themes
+├── backend/               # Rust backend (cargo build --release → one binary)
+│   └── src/
+│       ├── main.rs        #   HTTP+WS server, static site, rate limit, shutdown
+│       ├── hub.rs         #   WebSocket protocol: Y updates, awareness, chat, voice
+│       ├── room.rs        #   Yjs rooms, seed files, JSONL event log, approvals, bridge
+│       ├── agents.rs      #   multi-agent engine + tools + legacy AI peer
+│       ├── runner.rs      #   sandboxed execution (js/py/c/cpp/perl/rust) + checks
+│       ├── ai.rs          #   provider hub (OpenAI/Anthropic/Gemini/…/Z.AI + fallback)
+│       ├── api.rs         #   REST endpoints (run, check, checkpoint, replay…)
+│       ├── auth.rs        #   accounts + HMAC-signed session cookies
+│       ├── terminal.rs    #   virtual terminal commands (incl. git status/log)
+│       ├── demo.rs        #   simulated peers (Nova, Kai, Mira)
+│       └── aw.rs          #   awareness glue + yjs-compatible cursor JSON
+├── server.mjs, server/    # legacy Node backend (fallback; needs build:node)
+├── scripts/
+│   ├── start.mjs          # picks the Rust binary, falls back to Node
+│   ├── export-build.mjs   # static-export build for the Rust server
+│   └── protocol-smoke.mjs # end-to-end protocol test against a running server
+├── app/                   # Next.js App Router (page, layout, globals.css)
+├── components/            # the workbench: TitleBar, ActivityBar, ExplorerView,
+│                          # ScmView, RunView, ExtensionsView, TabBar, Editor,
+│                          # Minimap, CommandPalette, StatusBar, ChatPanel,
+│                          # LivePanel, Presence, VoicePanel, LoginDialog, …
+└── lib/                   # useRoom (CRDT client + presence), collab (change
+                           # attribution + peer cursors), liveRanges (editor
+                           # decorations), themes
 ```
+
+### Hardening
+
+- Sandboxed runner: isolated subprocess in a throwaway temp workspace, hard 10s timeout **per stage** (compile then run), 256 KiB output caps, no shell, process-group kill, scrubbed environment
+- Per-IP rate limiting on every request and a per-IP websocket-connection cap
+- 1 MB request body cap; every input field length-checked
+- HMAC-signed session cookies — **restart-surviving logins** (no server-side session store to lose)
+- scrypt password hashing (same parameters/file format as before — existing `data/users.json` keeps working)
+- Atomic writes for users/config; append-only JSONL room logs; graceful shutdown on SIGTERM
+- AI provider keys never leave the server; the public config only reports `hasKey`/`keyPreview`
+
+## Accounts, voice and collaboration
+
+### Sign in
+
+Press **sign in** in the status bar (or the account button in the activity bar) to create a username/password account or sign in to an existing one. Identity is stored with scrypt-hashed passwords in `data/users.json` (gitignored) and an httpOnly session cookie, and it pins your name and colour in every room. Guests are always welcome — continue without an account and you get a random identity instead.
+
+### Voice conference
+
+Press **join voice** in the status bar. Everyone in the call appears as a strip of avatars under the title bar, with mute and leave controls. Audio flows peer-to-peer over WebRTC (mesh topology between room peers); the server only relays signalling — it never hears your call. Leave by closing the tab or the leave button; disconnects propagate automatically.
+
+### Same project, many people, live
+
+Open the same room URL in several browsers (or share it with your team): editing is CRDT-based, every cursor and selection is visible, every change is attributed to its author, chat and the shared terminal are in sync, and the Live panel shows a running feed of who changed what.
+
+### Running code
+
+The sandbox runner supports **JavaScript/Node, Python, C, C++, Perl and Rust** out of the box (plus HTML preview). Java needs a JDK on the server. Press the Run button (F5), the play icon in the Run view, or ask an agent to `run_file`. Each run is an isolated subprocess with a 10s timeout per stage and capped output.
 
 ## Run it
 
 ```bash
 npm install
-npm run build     # production Next.js build
-npm start         # http://localhost:3000  (NODE_ENV=production node server.mjs)
+npm run build         # static export of the frontend (out/)
+npm run build:rust    # compile the Rust backend (cargo build --release)
+npm start             # http://localhost:3000 — single Rust binary serves everything
 ```
 
-For development: `npm run dev` (same custom server, dev-mode Next).
+No Rust toolchain? The Node fallback still works: `npm run build:node && npm start` (start.mjs auto-detects and uses `server.mjs` when the binary is missing).
 
-The AI agent expects a `z-ai-web-dev-sdk` compatible environment; without it every other feature works, and agent turns report an error instead of crashing.
+For development: `npm run dev` (in-process Next dev server through the legacy Node backend).
+
+Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end.
+
+### AI
+
+Out of the box the room uses Z.AI through the bundled SDK. To use other providers, open **Settings → AI Providers**, enable one, paste its key and pick a model — or set the matching environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `ZAI_API_KEY`).
 
 ### Environment
 
-- Node.js ≥ 18
+- Node.js ≥ 18 (build + dev mode; the production server itself is Rust)
+- Rust toolchain ≥ 1.75 (only to build the backend: `npm run build:rust`)
 - Python 3 (optional, for `.py` runs and checks)
 - No database — everything persists under `data/rooms/`
 

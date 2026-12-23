@@ -20,6 +20,9 @@ export const IconDebug = icon(<><circle cx="12" cy="13" r="5" /><path d="M12 8V5
 export const IconExtensions = icon(<><rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1" /><rect x="13" y="3.5" width="7.5" height="7.5" rx="1" /><rect x="3.5" y="13" width="7.5" height="7.5" rx="1" /><path d="M16.75 13v7.5M13.75 17.5 16.75 20.5l3-3" /></>);
 export const IconHistory = icon(<><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /><path d="M12 8v4l3 2" /></>);
 export const IconAccount = icon(<><circle cx="12" cy="8.5" r="4" /><path d="M4.5 20a7.5 7.5 0 0 1 15 0" /></>);
+export const IconMicOff = icon(<><path d="M9 6a3 3 0 0 1 6 0v5M12 15.5a3.5 3.5 0 0 1-3.2-2.1" /><path d="M5.5 11.5a6.5 6.5 0 0 0 9.9 5.6M18.5 11.5c0 .9-.2 1.8-.5 2.6" /><path d="M12 18.5V21M9 21h6M4 4l16 16" /></>);
+export const IconMic = icon(<><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" /><path d="M12 18v3" /><path d="M9 21h6" /></>);
+export const IconUsers = icon(<><circle cx="9" cy="8" r="3.4" /><path d="M2.8 19.2a6.2 6.2 0 0 1 12.4 0" /><path d="M16.2 5.2a3.2 3.2 0 0 1 0 6.1" /><path d="M17.6 13.6a5.6 5.6 0 0 1 3.6 5.2" /></>);
 export const IconGear = icon(<><circle cx="12" cy="12" r="3" /><path d="M12 2.8 13 5a7.2 7.2 0 0 1 2.2 1l2.5-.6 1.4 2.4-1.7 1.9a7.3 7.3 0 0 1 0 2.4l1.7 1.9-1.4 2.4-2.5-.6a7.2 7.2 0 0 1-2.2 1l-1 2.2h-2l-1-2.2a7.2 7.2 0 0 1-2.2-1l-2.5.6-1.4-2.4 1.7-1.9a7.3 7.3 0 0 1 0-2.4L3.4 7.8l1.4-2.4 2.5.6A7.2 7.2 0 0 1 9.5 5l1-2.2z" /></>);
 
 // ---------- generic actions ----------
@@ -106,6 +109,7 @@ const FILE_STYLES = {
   md: { label: 'MD', c: '#8ba0ff' }, txt: { label: 'TXT', c: '#9aa5bd' }, sh: { label: 'SH', c: '#8fa3b8' },
   yml: { label: 'YML', c: '#ff6b9d' }, yaml: { label: 'YML', c: '#ff6b9d' }, env: { label: 'ENV', c: '#f5c524' },
   svg: { label: 'SVG', c: '#ffb13b' }, xml: { label: 'XML', c: '#8ba0ff' },
+  rs: { label: 'RS', c: '#dea584' }, c: { label: 'C', c: '#7c9cff' }, cpp: { label: 'C+', c: '#7c9cff' }, cc: { label: 'C+', c: '#7c9cff' }, cxx: { label: 'C+', c: '#7c9cff' }, pl: { label: 'PL', c: '#61dafb' },
 };
 
 export function FileChip({ path, size = 22 }) {

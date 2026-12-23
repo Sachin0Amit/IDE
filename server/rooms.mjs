@@ -26,12 +26,27 @@ export class Room {
     this.log = [];
     this.nextId = 1;
     this.conns = new Map(); // ws -> { id, name, color, clientId }
+    this.bots = new Map(); // name -> BotPeer (simulated collaborators)
+    this.agents = new Map(); // id -> AgentPeer (LLM-driven peers)
+    this.bridge = null; // WebSocket to the user's local bridge, if any
+    this.bridgePending = new Map(); // request id -> { resolve, reject, timer }
+    this.approvals = new Map(); // approval id -> { resolve, timer, agentId, action }
+    this.voice = new Map(); // clientId -> { name, color } (participants in the voice call)
+    // Changes whenever the room is recreated (server restart). Clients use it
+    // to detect that their local document belongs to a previous incarnation.
+    this.epoch = Math.random().toString(36).slice(2, 10);
+    // Client ids that legitimately own structs in this room. Used to reject
+    // documents pushed by a page left over from a previous incarnation.
+    this.knownClients = new Set([this.doc.clientID]);
     this.aiTimer = null;
     this.logPath = path.join(DATA_DIR, `${sanitize(name)}.jsonl`);
     this.load();
     // attach the update handler BEFORE seeding so the seed itself is persisted
     this.doc.on('update', (update, origin) => {
       if (origin === 'load' || origin === 'replay') return;
+      try {
+        for (const st of Y.decodeUpdate(update).structs) this.knownClients.add(st.id.client);
+      } catch { /* ignore */ }
       const actor = origin === 'ai' ? 'ai' : origin === 'system' ? 'system' : (origin && origin.name) || 'user';
       this.appendLog({ type: 'y', actor, u: b64(update) });
       const msg = new Uint8Array(update.length + 1);
@@ -180,9 +195,14 @@ export class Room {
       sock.send(new Uint8Array([1, ...encodeAwarenessUpdate(this.awareness, states)]));
     }
     sock.send(JSON.stringify({
-      t: 'hello', room: this.name,
+      t: 'hello', room: this.name, epoch: this.epoch,
+      // a brand-new room has nothing but the seed; a client that already
+      // holds files for it is a page left over from a previous incarnation
+      fresh: this.log.length <= 2,
       chat: this.chatHistory(80),
       checkpoints: this.checkpoints(),
+      annotations: this.annotations(),
+      approvals: this.pendingApprovals(),
       eventCount: this.log.length,
     }));
     this.sendPresence();
@@ -215,11 +235,194 @@ export class Room {
 
   sendPresence() {
     const peers = [];
-    for (const [clientId, state] of this.awareness.getStates()) {
-      if (!state || !state.user) continue;
-      peers.push({ clientId, name: state.user.name, color: state.user.color, file: state.file || null, ai: !!state.user.ai });
+    const addState = (clientId, state) => {
+      if (!state || !state.user) return;
+      peers.push({
+        clientId,
+        name: state.user.name,
+        color: state.user.color,
+        file: state.file || null,
+        ai: !!state.user.ai,
+        agentId: state.user.agentId || null,
+        // the AI writes into the room doc, so its CRDT client id differs
+        // from its awareness id — publish it so clients can attribute edits
+        docClientId: state.user.ai ? this.doc.clientID : undefined,
+      });
+    };
+    for (const [clientId, state] of this.awareness.getStates()) addState(clientId, state);
+    for (const bot of this.bots.values()) {
+      for (const [clientId, state] of bot.awareness.getStates()) addState(clientId, state);
+    }
+    for (const agent of this.agents.values()) {
+      for (const [clientId, state] of agent.awareness.getStates()) addState(clientId, state);
     }
     this.broadcastJson({ t: 'presence', peers });
+  }
+
+  // Apply an update authored by another Y.Doc (a simulated peer) into the
+  // room doc. The structs keep their original client id, so every viewer can
+  // attribute the change to that peer.
+  applyExternalUpdate(update, source) {
+    // Bot docs are server-side and trusted; adopt their client ids first so
+    // the foreign-struct guard in ws.mjs never rejects their work.
+    try {
+      for (const st of Y.decodeUpdate(update).structs) this.knownClients.add(st.id.client);
+    } catch { /* ignore */ }
+    Y.applyUpdate(this.doc, update, { name: source.name, color: source.color, bot: true });
+  }
+
+  // ---------- local bridge ----------
+  // The bridge is a small Node process the user runs on their own machine.
+  // It connects to this room and executes file/shell tools locally, so an
+  // agent can work on the user's real project directory.
+  attachBridge(ws) {
+    if (this.bridge) { try { this.bridge.close(); } catch { /* ignore */ } }
+    this.bridge = ws;
+    this.broadcastJson({ t: 'bridge', connected: true });
+    this.sendPresence();
+  }
+
+  detachBridge(ws) {
+    if (this.bridge === ws) {
+      this.bridge = null;
+      for (const [, pending] of this.bridgePending) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error('local bridge disconnected'));
+      }
+      this.bridgePending.clear();
+      this.broadcastJson({ t: 'bridge', connected: false });
+      this.sendPresence();
+    }
+  }
+
+  bridgeCall(tool, args, timeoutMs = 30_000) {
+    if (!this.bridge) return Promise.reject(new Error('no local bridge connected'));
+    const id = Math.random().toString(36).slice(2);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.bridgePending.delete(id);
+        reject(new Error('local bridge timed out'));
+      }, timeoutMs);
+      this.bridgePending.set(id, { resolve, reject, timer });
+      try {
+        this.bridge.send(JSON.stringify({ t: 'bridge-exec', id, tool, args }));
+      } catch (e) {
+        clearTimeout(timer);
+        this.bridgePending.delete(id);
+        reject(e);
+      }
+    });
+  }
+
+  handleBridgeMessage(msg) {
+    if (msg?.t !== 'bridge-result') return false;
+    const pending = this.bridgePending.get(msg.id);
+    if (!pending) return true;
+    clearTimeout(pending.timer);
+    this.bridgePending.delete(msg.id);
+    pending.resolve({ ok: msg.ok !== false, output: msg.output || '', error: msg.error || null });
+    return true;
+  }
+
+  // ---------- voice conference ----------
+  // WebRTC is peer-to-peer; the server only relays signalling and tracks
+  // who is in the call so joiners can learn the current participants.
+  sendToClient(clientId, obj) {
+    const s = JSON.stringify(obj);
+    for (const [sock, meta] of this.conns) {
+      if (meta.clientId === clientId) {
+        try { sock.send(s); } catch { /* ignore */ }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  voiceMembers() {
+    return [...this.voice.entries()].map(([clientId, v]) => ({ clientId, ...v }));
+  }
+
+  voiceJoin(clientId, name, color) {
+    this.voice.set(clientId, { name, color });
+    return this.voiceMembers();
+  }
+
+  voiceLeave(clientId) {
+    const was = this.voice.delete(clientId);
+    if (was) this.broadcastJson({ t: 'voice', kind: 'leave', clientId });
+    return was;
+  }
+
+  // ---------- approval gates ----------
+  // Consequential agent actions pause here until a human approves them.
+  requestApproval(agentId, name, color, action) {
+    const id = Math.random().toString(36).slice(2);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.approvals.delete(id);
+        resolve(false);
+      }, 180_000);
+      this.approvals.set(id, { resolve, timer, agentId, action, name, color });
+      this.broadcastJson({ t: 'approval', id, agentId, name, color, action });
+    });
+  }
+
+  pendingApprovals() {
+    return [...this.approvals.entries()].map(([id, a]) => ({
+      id, agentId: a.agentId, name: a.name, color: a.color, action: a.action,
+    }));
+  }
+
+  resolveApproval(id, ok) {
+    const a = this.approvals.get(id);
+    if (!a) return false;
+    clearTimeout(a.timer);
+    this.approvals.delete(id);
+    a.resolve(!!ok);
+    this.broadcastJson({ t: 'approval-resolved', id, ok: !!ok });
+    return true;
+  }
+
+  // ---------- agent annotations (Skydive-style callouts) ----------
+  annotate(agentId, name, color, path, line, text) {
+    const e = this.appendLog({ type: 'annotation', agentId, name, color, path, line, text });
+    this.broadcastJson({
+      t: 'annotation', id: e.id, ts: e.ts, agentId, name, color, path, line, text,
+    });
+    return e;
+  }
+
+  annotations(limit = 40) {
+    return this.log
+      .filter((e) => e.type === 'annotation')
+      .slice(-limit)
+      .map(({ id, ts, agentId, name, color, path, line, text }) => ({ id, ts, agentId, name, color, path, line, text }));
+  }
+
+  // ---------- agent helpers ----------
+  onAgentFinished(agent) {
+    this.broadcastJson({ t: 'agents', agents: [...this.agents.values()].map((a) => ({
+      id: a.id, name: a.name, color: a.color, state: a.state, task: a.task, error: a.error,
+    })) });
+  }
+
+  // Materialise the room's files on disk so shell tools can operate on them.
+  workspaceDir() {
+    const dir = path.join(DATA_DIR, '..', 'workspaces', this.name);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const p of this.filePaths()) {
+      const full = path.join(dir, p);
+      if (!full.startsWith(dir)) continue;
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      try { fs.writeFileSync(full, this.fileText(p)); } catch { /* ignore */ }
+    }
+    return dir;
+  }
+
+  broadcastAwareness(awareness, clients) {
+    try {
+      this.broadcastRaw(1, encodeAwarenessUpdate(awareness, clients));
+    } catch { /* ignore */ }
   }
 
   // AI presence: a fake peer whose cursor the editor renders like any human's

@@ -1,12 +1,16 @@
 {
   "name": "cloudstudio-ide",
   "version": "1.0.0",
-  "description": "Real-time collaborative IDE in the browser: CRDT multi-cursor editing, split editors, command palette, minimap, problems, source control, terminal, sandboxed runs, AI agent peer, diff, checkpoints and session replay.",
+  "description": "Real-time collaborative IDE in the browser: multi-agent AI peers with live cursors, multi-provider model routing, local bridge for your own filesystem, CRDT editing, terminal, diff, checkpoints and replay. Backend in Rust.",
   "main": "index.js",
   "scripts": {
     "dev": "node server.mjs",
-    "start": "NODE_ENV=production node server.mjs",
-    "build": "next build"
+    "build": "node scripts/export-build.mjs",
+    "build:node": "next build",
+    "build:rust": "cargo build --release --manifest-path backend/Cargo.toml",
+    "start": "node scripts/start.mjs",
+    "start:node": "NODE_ENV=production node server.mjs",
+    "bridge": "node bridge/local-bridge.mjs"
   },
   "keywords": [],
   "author": "Sachin0Amit",

@@ -13,6 +13,8 @@ import { markdown } from '@codemirror/lang-markdown';
 import { indentUnit } from '@codemirror/language';
 import { yCollab } from 'y-codemirror.next';
 import { cmTheme, THEMES } from '../lib/themes';
+import { applyLiveRanges, clearLiveRanges, liveRanges } from '../lib/liveRanges';
+import { applyAnnotations, annotationsExtension } from '../lib/annotations';
 import Minimap from './Minimap';
 
 const fontSizeComp = new Compartment();
@@ -59,7 +61,7 @@ export function extractSymbols(text) {
 }
 
 export default function Editor({
-  doc, awareness, path, settings = {}, onReady, onCursor, onSelection, onSymbols,
+  doc, awareness, path, settings = {}, onReady, onCursor, onSelection, onSymbols, liveMark, annotations,
 }) {
   const hostRef = useRef(null);
   const viewRef = useRef(null);
@@ -102,6 +104,8 @@ export default function Editor({
         lineNumComp.of(settings.lineNumbers === false ? [] : [lineNumbers(), highlightActiveLineGutter()]),
         themeComp.of(cmTheme(settings.theme || 'dark-plus')),
         yCollab(ytext, awareness),
+        liveRanges(),
+        annotationsExtension(),
         EditorView.updateListener.of((u) => {
           if (u.selectionSet || u.docChanged) {
             const sel = u.state.selection.main;
@@ -174,6 +178,21 @@ export default function Editor({
     if (!v) return;
     v.dispatch({ effects: themeComp.reconfigure(cmTheme(settings.theme || 'dark-plus')) });
   }, [settings.theme]);
+
+  // Pin agent callouts on their lines.
+  useEffect(() => {
+    const v = viewRef.current;
+    if (!v) return;
+    applyAnnotations(v, annotations || []);
+  }, [annotations, view]);
+
+  // Paint the latest remote edit for this file with its author's colour.
+  useEffect(() => {
+    const v = viewRef.current;
+    if (!v) return;
+    if (liveMark?.ranges?.length) applyLiveRanges(v, liveMark);
+    else clearLiveRanges(v);
+  }, [liveMark, view]);
 
   return (
     <div className="editor-wrap">

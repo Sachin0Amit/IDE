@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import PeerAvatar from './PeerAvatar';
 import {
   FileChip, IconChevronRight, IconNewFile, IconNewFolder, IconRefresh,
   IconCollapseAll, IconClose, IconFolder, IconChevronDown,
@@ -31,7 +32,7 @@ function buildTree(paths) {
 
 // Explorer: OPEN EDITORS / WORKSPACE tree / OUTLINE.
 export default function ExplorerView({
-  files, openEditors, dirtySet, active, symbols, roomName,
+  files, openEditors, dirtySet, active, symbols, roomName, filePeers = {},
   onOpen, onOpenToSide, onCloseTab, onActivateGroup, onCreate, onDelete, onRename,
   onJump, onFileCtx, createSignal = 0, renameRequest = null,
 }) {
@@ -118,6 +119,13 @@ export default function ExplorerView({
     >
       <FileChip path={p} size={16} />
       <span className="tree-label">{p.split('/').pop()}</span>
+      {filePeers?.[p]?.length ? (
+        <span className="file-presence">
+          {filePeers[p].slice(0, 2).map((pe) => (
+            <PeerAvatar key={pe.clientId} name={pe.name} color={pe.color} ai={pe.ai} size="sm" title={`${pe.name} is in ${p}`} />
+          ))}
+        </span>
+      ) : null}
       {dirtySet.has(p) ? <span className="dirty-dot" /> : null}
     </div>
   );

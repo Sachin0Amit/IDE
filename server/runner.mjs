@@ -10,12 +10,30 @@ import path from 'node:path';
 const TIMEOUT_MS = 10_000;
 const MAX_OUTPUT = 256 * 1024;
 
+// Languages the sandbox can actually run, with the command needed per entry.
+const LANGS = {
+  javascript: { exts: ['js', 'mjs', 'cjs'], kind: 'interpreted', cmd: (f) => ['node', [f]] },
+  python: { exts: ['py'], kind: 'interpreted', cmd: (f) => ['python3', ['-I', f]] },
+  html: { exts: ['html', 'htm'], kind: 'preview' },
+  c: { exts: ['c'], kind: 'compiled', cmd: (f) => ['gcc', [f, '-o', 'a.out'], 'a.out'] },
+  cpp: { exts: ['cpp', 'cc', 'cxx'], kind: 'compiled', cmd: (f) => ['g++', [f, '-o', 'a.out'], 'a.out'] },
+  java: { exts: ['java'], kind: 'java-missing-jdk' },
+  perl: { exts: ['pl'], kind: 'interpreted', cmd: (f) => ['perl', [f]] },
+};
+
 export function languageFor(p) {
   const ext = String(p).split('.').pop().toLowerCase();
-  if (ext === 'py') return 'python';
-  if (ext === 'js' || ext === 'mjs' || ext === 'cjs') return 'javascript';
-  if (ext === 'html' || ext === 'htm') return 'html';
+  for (const [id, def] of Object.entries(LANGS)) {
+    if (def.exts.includes(ext)) return id;
+  }
   return null;
+}
+
+/** Languages actually runnable in this deployment (used by the Run view). */
+export function availableLanguages() {
+  return Object.entries(LANGS)
+    .filter(([id]) => id !== 'html')
+    .map(([id, def]) => ({ id, kind: def.kind, exts: def.exts }));
 }
 
 export async function runCode({ language, path: entryPath, files }) {
@@ -29,10 +47,38 @@ export async function runCode({ language, path: entryPath, files }) {
     }
     const entry = safeJoin(dir, entryPath);
     if (!entry) return { ok: false, output: `invalid path: ${entryPath}`, durationMs: 0, timedOut: false };
-    const cmd = language === 'python' ? 'python3' : 'node';
-    const args = language === 'python' ? ['-I', entry] : [entry];
+    const def = LANGS[language];
+    if (!def) return { ok: false, output: `unsupported language: ${language}`, durationMs: 0, timedOut: false };
+
     const t0 = Date.now();
-    const res = await spawnCapture(cmd, args, { cwd: dir, timeoutMs: TIMEOUT_MS });
+    let res;
+    if (def.kind === 'compiled') {
+      // compile then run, each with its own timeout budget
+      const [cc, cargs, bin] = def.cmd(path.basename(entry));
+      const c1 = await spawnCapture(cc, cargs, { cwd: dir, timeoutMs: TIMEOUT_MS });
+      if (c1.code !== 0) {
+        const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).trim();
+        return { ok: false, exitCode: c1.code, timedOut: c1.timedOut, output: `compile error:\n${out}`, durationMs: Date.now() - t0 };
+      }
+      res = await spawnCapture(`./${bin}`, [], { cwd: dir, timeoutMs: TIMEOUT_MS });
+    } else if (def.kind === 'java-missing-jdk') {
+      return { ok: false, exitCode: -1, timedOut: false, output: 'The Java runtime is present but this server has no JDK compiler (javac). Install a JDK to run .java files.', durationMs: 0 };
+    } else if (def.kind === 'java') {
+      // javac Main.java && java -cp . Main
+      const base = path.basename(entry, '.java');
+      const c1 = await spawnCapture('javac', [path.basename(entry)], { cwd: dir, timeoutMs: TIMEOUT_MS });
+      if (c1.code !== 0) {
+        const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).trim();
+        return { ok: false, exitCode: c1.code, timedOut: c1.timedOut, output: `compile error:\n${out}`, durationMs: Date.now() - t0 };
+      }
+      res = await spawnCapture('java', ['-cp', '.', base], { cwd: dir, timeoutMs: TIMEOUT_MS });
+    } else if (def.kind === 'preview') {
+      return { ok: true, exitCode: 0, timedOut: false, output: '(HTML preview — press the Preview button)', durationMs: 0 };
+    } else {
+      const [cmd, args] = def.cmd(path.basename(entry));
+      res = await spawnCapture(cmd, args, { cwd: dir, timeoutMs: TIMEOUT_MS });
+    }
+
     const output = (res.stdout + (res.stderr ? `\n${res.stderr}` : '')).slice(0, MAX_OUTPUT).trim();
     return {
       ok: res.timedOut ? false : res.code === 0,

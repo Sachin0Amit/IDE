@@ -1,10 +1,11 @@
 'use client';
 
-import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconSplit, IconTerminal, IconBell } from './Icons.jsx';
+import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconSplit, IconTerminal, IconBell, IconUsers } from './Icons.jsx';
+import PeerAvatar from './PeerAvatar';
 
 // Welcome page (VS Code Start style) shown in the first editor group when
 // no regular file is open.
-export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, onSettings, roomName, files, onOpenFile }) {
+export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, onSettings, roomName, files, onOpenFile, peers = [], demoActive, onToggleDemo }) {
   const recent = (files || []).slice(0, 6);
   return (
     <div className="welcome">
@@ -31,8 +32,29 @@ export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, o
           </>
         ) : null}
       </div>
-      <div style={{ flex: '0 0 300px' }}>
-        <h2>Keyboard shortcuts</h2>
+      <div style={{ flex: '0 0 320px' }}>
+        <h2>Live collaboration</h2>
+        <div className="welcome-live">
+          <div className="welcome-live-row">
+            <div className="presence-avatars">
+              {peers.length ? peers.slice(0, 6).map((p) => (
+                <PeerAvatar key={p.clientId} name={p.name} color={p.color} ai={p.ai} live={demoActive} dot title={p.name} />
+              )) : <PeerAvatar name="You" color="#7c6bff" dot />}
+            </div>
+            <span className="welcome-live-label">
+              {peers.length ? `${peers.length} peer${peers.length === 1 ? '' : 's'} in this room` : 'You are the only one here'}
+            </span>
+          </div>
+          <div className="welcome-live-hint">
+            Open this URL in a second tab and every cursor, selection and edit shows up here in real time —
+            attributed to its author.
+          </div>
+          <button className={`demo-toggle ${demoActive ? 'on' : ''}`} onClick={() => onToggleDemo?.(!demoActive)}>
+            <IconUsers width={13} height={13} />
+            {demoActive ? 'Simulate peers: on' : 'Simulate peers'}
+          </button>
+        </div>
+        <h2 style={{ marginTop: 22 }}>Keyboard shortcuts</h2>
         <div className="welcome-kbd">
           <b>Ctrl+P / Ctrl+Shift+P</b><span>quick open / commands</span>
           <b>Ctrl+B / Ctrl+J</b><span>toggle sidebar / panel</span>

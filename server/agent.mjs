@@ -21,6 +21,7 @@ export async function agentTurn(room, message, { mode = 'agent' } = {}) {
   const active = files.includes(room.lastActiveFile) ? room.lastActiveFile : files[0];
   room.setAiCursor(active, 0);
   room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'turn-start', path: active });
+  broadcastAction(room, 'turn-start', active);
 
   const history = room.chatHistory(12)
     .filter((m) => m.type === 'chat')
@@ -53,6 +54,7 @@ export async function agentTurn(room, message, { mode = 'agent' } = {}) {
     conversation.push({ role: 'user', content: `Tool results:\n${JSON.stringify(results, null, 2)}\n\nContinue if needed (same JSON format). If you just wrote runnable code, run it now with run_file. If everything is done, reply with {"say": "...", "actions": []}.` });
   }
   room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'turn-end', path: active });
+  broadcastAction(room, 'turn-end', active);
   room.broadcastJson({ t: 'agent-done' });
 }
 
@@ -63,6 +65,15 @@ function say(room, text) {
 
 function status(room, text) {
   room.broadcastJson({ t: 'agent-status', text });
+}
+
+// Tell every viewer what the agent just did, so the live feed can show its
+// work alongside human edits (same shape as a CRDT-attributed change).
+function broadcastAction(room, tool, path, extra = {}) {
+  room.broadcastJson({
+    t: 'agent-action',
+    action: { id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ts: Date.now(), tool, path, ...extra },
+  });
 }
 
 const SYSTEM_PROMPT = `You are an AI coding agent embedded as a live peer in a real-time collaborative code editor (CloudStudio). Humans see your cursor moving and your edits appearing character by character as you work.
@@ -156,6 +167,7 @@ async function runAction(room, action) {
     status(room, `writing ${p}`);
     await typeWrite(room, p, content);
     room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'write_file', path: p });
+    broadcastAction(room, 'write_file', p, { bytes: content.length });
     // follow up so the agent can chain run_file after writing
     return { tool, path: p, ok: true, bytes: content.length, followUp: true };
   }
@@ -175,6 +187,10 @@ async function runAction(room, action) {
     });
     room.setAiCursor(p, idx + replace.length);
     room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'edit_file', path: p });
+    broadcastAction(room, 'edit_file', p, {
+      line: current.slice(0, idx).split('\n').length,
+      bytes: replace.length,
+    });
     return { tool, path: p, ok: true, replaced: find.length };
   }
 
@@ -186,6 +202,7 @@ async function runAction(room, action) {
     const r = await runCode({ language, path: p, files: room.filesSnapshot() });
     broadcastExec(room, p, r);
     room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'run_file', path: p });
+    broadcastAction(room, 'run_file', p, { bytes: (r.output || '').length });
     return {
       tool, path: p, ok: r.ok, exitCode: r.exitCode, timedOut: r.timedOut,
       output: (r.output || '(no output)').slice(0, 1500),

@@ -2,6 +2,7 @@
 
 import { useRef, useState } from 'react';
 import { FileChip, IconClose, IconSplit, IconPlay, IconGear, IconRocket, IconRefresh } from './Icons.jsx';
+import PeerAvatar from './PeerAvatar';
 
 function SpecialChip({ path, size = 16 }) {
   const style = {
@@ -16,6 +17,7 @@ function SpecialChip({ path, size = 16 }) {
 // context menu, split / run / preview actions.
 export default function TabBar({
   tabs, active, dirtySet, onActivate, onClose, onMove, onSplit, onRun, onPreview, onTabCtx, isHtml,
+  filePeers = {},
 }) {
   const [dragIdx, setDragIdx] = useState(-1);
   const [dropIdx, setDropIdx] = useState(-1);
@@ -54,6 +56,17 @@ export default function TabBar({
               {special ? <SpecialChip path={p} /> : <FileChip path={p} size={16} />}
               <span className="tab-name">{p === '~settings' ? 'Settings' : p === '~welcome' ? 'Welcome' : p.split('/').pop()}</span>
               {dirtySet?.has(p) ? <span className="tab-dirty" /> : null}
+              {filePeers?.[p]?.length ? (
+                <span className="tab-peers" title={filePeers[p].map((pe) => pe.name).join(', ')}>
+                  <PeerAvatar
+                    name={filePeers[p][0].name}
+                    color={filePeers[p][0].color}
+                    ai={filePeers[p][0].ai}
+                    size="sm"
+                  />
+                  {filePeers[p].length > 1 ? <span className="tab-peer-more">+{filePeers[p].length - 1}</span> : null}
+                </span>
+              ) : null}
               <button className="tab-close" title="Close (Ctrl+W)" onClick={close(p)}>
                 <IconClose width={11} height={11} />
               </button>

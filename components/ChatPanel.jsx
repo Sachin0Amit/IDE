@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { IconSparkle, IconSend, IconChevronDown } from './Icons.jsx';
+import { IconSparkle, IconSend, IconMic } from './Icons.jsx';
 import { FileChip } from './Icons.jsx';
 
 const SUGGESTIONS = [
@@ -14,11 +14,38 @@ const SUGGESTIONS = [
 // Agent Manager dock (Antigravity style): shared room chat + AI agent with
 // two modes (Agent / Ask), live status, suggestion chips, context chip.
 export default function ChatPanel({
-  chat, agentStatus, agentBusy, activeFile, onSend, autoReply, setAutoReply, mode, setMode, onGoPalette,
+  chat, agentStatus, agentBusy, activeFile, onSend, autoReply, setAutoReply, mode, setMode, hub,
 }) {
   const [text, setText] = useState('');
   const [showSuggest, setShowSuggest] = useState(true);
+  const [listening, setListening] = useState(false);
+  const recRef = useRef(null);
   const logRef = useRef(null);
+
+  // Voice input (Web Speech API) — dictate a task instead of typing it.
+  const toggleVoice = () => {
+    if (recRef.current) {
+      try { recRef.current.stop(); } catch { /* ignore */ }
+      recRef.current = null;
+      setListening(false);
+      return;
+    }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { alert('Speech recognition is not available in this browser.'); return; }
+    const rec = new SR();
+    rec.lang = navigator.language || 'en-US';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.onresult = (e) => {
+      const t = [...e.results].map((r) => r[0].transcript).join('');
+      setText(t);
+    };
+    rec.onend = () => { setListening(false); recRef.current = null; };
+    rec.onerror = () => { setListening(false); recRef.current = null; };
+    recRef.current = rec;
+    setListening(true);
+    try { rec.start(); } catch { setListening(false); }
+  };
 
   useEffect(() => {
     const el = logRef.current;
@@ -35,6 +62,7 @@ export default function ChatPanel({
 
   return (
     <div className="chat">
+      {hub}
       <div className="chat-modes">
         <button className={`mode ${mode === 'agent' ? 'on' : ''}`} onClick={() => setMode('agent')} title="Agent: can edit files and run code">
           <IconSparkle width={13} height={13} /> Agent
@@ -51,14 +79,14 @@ export default function ChatPanel({
       <div className="chat-log" ref={logRef}>
         {chat.length === 0 ? (
           <div className="msg sys"><div className="bubble">
-            No messages yet. Command the agent — it joins the room with its own visible cursor,
-            edits files live and runs the result. Try <b>“add a sieve.py and run it”</b>.
+            Pick a provider and model above, then delegate a task. Agents join the room with their own
+            cursors, edit files live and run the result. Try <b>“add a sieve.py and run it”</b>.
           </div></div>
         ) : null}
         {chat.map((m) => (
           <div key={m.id} className={`msg ${m.role === 'ai' ? 'ai' : 'mine'}`}>
             <div className="who">
-              {m.role === 'ai' ? '✦ AI Agent' : m.author}
+              {m.role === 'ai' ? `✦ ${m.author || 'AI Agent'}` : m.author}
               <span className="when" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
                 {new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
@@ -95,6 +123,13 @@ export default function ChatPanel({
             }}
           />
         </div>
+        <button
+          className={`voice-btn ${listening ? 'on' : ''}`}
+          onClick={toggleVoice}
+          title={listening ? 'Stop listening' : 'Dictate with your microphone'}
+        >
+          <IconMic width={15} height={15} />
+        </button>
         <button className="send" onClick={() => submit()} disabled={!text.trim()} title="Send (Enter)">
           <IconSend width={15} height={15} />
         </button>

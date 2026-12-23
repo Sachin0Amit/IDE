@@ -6,7 +6,7 @@ import { IconTrash, IconPlus, IconChevronDown } from './Icons.jsx';
 // Shared virtual terminal for the room, with command history (↑/↓),
 // clear action and welcome banner. Server executes against the CRDT
 // workspace (ls, cat, run, node, python, git status/log, touch, rm…).
-export default function Terminal({ room, tick }) {
+export default function Terminal({ room, tick, injected = [] }) {
   const [lines, setLines] = useState([
     { kind: 'sys', text: 'CloudStudio shared terminal — type "help" for commands. Everyone in the room sees the same history.' },
   ]);
@@ -22,6 +22,12 @@ export default function Terminal({ room, tick }) {
   }, [lines]);
 
   useEffect(() => { inputRef.current?.focus(); }, []);
+
+  // Lines pushed by an agent (the `terminal` IDE action).
+  useEffect(() => {
+    if (!injected.length) return;
+    setLines((l) => [...l, ...injected.map((i) => ({ kind: i.kind || 'out', text: i.text }))]);
+  }, [injected.length]);
 
   const run = async () => {
     const c = cmd.trim();

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRoom } from '../lib/useRoom';
+import { useLiveEdits, usePeerCursors, peersByFile } from '../lib/collab';
 import { undo, redo } from '@codemirror/commands';
 import { openSearchPanel } from '@codemirror/search';
 import Editor from './Editor';
@@ -16,6 +17,13 @@ import OutputPanel from './OutputPanel';
 import Terminal from './Terminal';
 import DiffPanel, { diffLines } from './DiffPanel';
 import ReplayPanel from './ReplayPanel';
+import LivePanel from './LivePanel';
+import { PresenceBar, EditingChip } from './Presence';
+import AIHub from './AIHub';
+import Approval from './Approval';
+import AgentLanes from './AgentLanes';
+import LoginDialog from './LoginDialog';
+import VoicePanel, { VoiceJoinButton } from './VoicePanel';
 import CommandPalette from './CommandPalette';
 import StatusBar from './StatusBar';
 import TitleBar from './TitleBar';
@@ -45,6 +53,15 @@ const DEFAULT_SETTINGS = {
   autoSave: true,
   autoReply: true,
   agentMode: 'agent',
+  maxAgents: 4,
+  approvalPolicy: 'ask',
+  actionSpeed: 'balanced',
+  autoFollow: true,
+  cursorLabels: false,
+  reduceMotion: false,
+  highContrast: false,
+  uiScale: 'normal',
+  focusRing: false,
 };
 
 function getUser() {
@@ -78,17 +95,42 @@ export default function Studio() {
   // hydrate after mount to avoid text mismatches.
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
-  const [user] = useState(() => (typeof window === 'undefined' ? { name: 'Ada', color: COLORS[0] } : getUser()));
+  const [guest] = useState(() => (typeof window === 'undefined' ? { name: 'Ada', color: COLORS[0] } : getUser()));
+  const [account, setAccount] = useState(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const user = account ? { name: account.username, color: account.color } : guest;
   const [roomName] = useState(() => getRoomName());
   const room = useRoom(roomName, user.name, user.color);
   const notif = useNotifications();
+
+  // Session check on load — a signed-in user keeps their identity and colour
+  // across rooms and reloads; everyone else stays a guest.
+  useEffect(() => {
+    fetch('/api/auth/me')
+      .then((r) => r.json())
+      .then((d) => { if (d.user) setAccount(d.user); setAuthChecked(true); })
+      .catch(() => setAuthChecked(true));
+  }, []);
 
   // ---------- settings ----------
   const [settings, setSettings] = useState(loadSettings);
   useEffect(() => {
     try { localStorage.setItem('cloudstudio.settings', JSON.stringify(settings)); } catch { /* ignore */ }
-    document.documentElement.dataset.theme = settings.theme;
-  }, [settings]);
+    const root = document.documentElement;
+    root.dataset.theme = settings.theme;
+    root.dataset.motion = settings.reduceMotion ? 'reduced' : 'full';
+    root.dataset.contrast = settings.highContrast ? 'high' : 'normal';
+    root.dataset.scale = settings.uiScale || 'normal';
+    root.dataset.focus = settings.focusRing ? 'visible' : 'default';
+    root.dataset.cursors = settings.cursorLabels ? 'always' : 'hover';
+    // keep the server in sync with the room's agent policy
+    fetch('/api/ai/policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ policy: settings.approvalPolicy }),
+    }).catch(() => { /* ignore */ });
+  }, [settings.theme, settings.reduceMotion, settings.highContrast, settings.uiScale, settings.focusRing, settings.cursorLabels, settings.approvalPolicy]);
   const setSetting = useCallback((key, value) => {
     setSettings((s) => ({ ...s, [key]: value }));
   }, []);
@@ -97,7 +139,7 @@ export default function Studio() {
   const [activityView, setActivityView] = useState('explorer');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [panelOpen, setPanelOpen] = useState(true);
-  const [panelTab, setPanelTab] = useState('terminal');
+  const [panelTab, setPanelTab] = useState('live');
   const [agentOpen, setAgentOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 1100));
   const [zen, setZen] = useState(false);
   const [sidebarW, setSidebarW] = useState(() => Math.min(Math.max(typeof window !== 'undefined' ? window.innerWidth * 0.18 : 260, 200), 320));
@@ -140,9 +182,27 @@ export default function Studio() {
   const preTurnRef = useRef(null);
   const viewsRef = useRef(new Map());
 
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const activePath = groups[activeGroup]?.active || '';
   const activePathRef = useRef('');
   activePathRef.current = activePath;
+
+  // ---------- live collaboration ----------
+  const live = useLiveEdits({
+    doc: room.doc.current,
+    files: room.files,
+    peers: room.peers,
+  });
+  const activeFilePath = activePath && !activePath.startsWith('~') ? activePath : '';
+  const peerCursors = usePeerCursors(room.awareness.current, room.doc.current, activeFilePath);
+  const filePeers = useMemo(
+    () => peersByFile(room.peers, room.awareness.current?.clientID),
+    [room.peers, room.awareness.current]
+  );
+  const [followingId, setFollowingId] = useState(null);
+  const [terminalFeed, setTerminalFeed] = useState([]);
+  const agentBusy = room.aiAgents.some((a) => a.state === 'working');
 
   const activeLang = useMemo(() => {
     if (!activePath || activePath.startsWith('~')) return '';
@@ -275,7 +335,7 @@ export default function Studio() {
 
   // ---------- agent review (Antigravity artifacts) ----------
   useEffect(() => {
-    if (room.agentBusy || !preTurnRef.current) return undefined;
+    if (agentBusy || !preTurnRef.current) return undefined;
     const t = setTimeout(() => {
       const before = preTurnRef.current;
       if (!before) return;
@@ -296,16 +356,16 @@ export default function Studio() {
       }
     }, 1500);
     return () => clearTimeout(t);
-  }, [room.agentBusy, room.files]);
+  }, [agentBusy, room.files]);
 
   const prevBusyRef = useRef(false);
   useEffect(() => {
-    if (prevBusyRef.current && !room.agentBusy) {
+    if (prevBusyRef.current && !agentBusy) {
       notif.notify('Agent finished — its edits await review in the panel.', { severity: 'ai' });
     }
-    prevBusyRef.current = room.agentBusy;
+    prevBusyRef.current = agentBusy;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room.agentBusy]);
+  }, [agentBusy]);
 
   const revertFile = useCallback((p) => {
     const doc = room.doc.current;
@@ -444,10 +504,52 @@ export default function Studio() {
     }, 280);
   }, [openFile, activeViewFor]);
 
+  // Agents can drive the IDE itself: open files, focus lines, push terminal
+  // output, switch panels and pin callouts — exactly like a user action.
+  useEffect(() => {
+    const last = room.ideActions[room.ideActions.length - 1];
+    if (!last) return;
+    const { tool, args = {}, color, name } = last;
+    if (tool === 'open_file') {
+      openFile(args.path);
+      if (settingsRef.current?.autoFollow && args.line) {
+        setTimeout(() => jumpToLine(args.path, args.line), 120);
+      }
+    } else if (tool === 'focus') {
+      jumpToLine(args.path, args.line || 1);
+    } else if (tool === 'open_panel') {
+      setPanelOpen(true);
+      setPanelTab(['live', 'terminal', 'output', 'problems', 'diff', 'replay'].includes(args.tab) ? args.tab : 'live');
+    } else if (tool === 'terminal') {
+      setPanelOpen(true);
+      setPanelTab('terminal');
+      setTerminalFeed((f) => [...f, { kind: 'cmd', text: args.cmd }, { kind: 'out', text: args.output || '(no output)' }].slice(-40));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room.ideActions]);
+
   const onEditorReady = useCallback((p, view, g) => {
     viewsRef.current.set(`${g}:${p}`, view);
     viewsRef.current.set(p, view);
   }, []);
+
+  // Follow a peer: open their file and put our cursor on their line.
+  const followPeer = useCallback((peer) => {
+    if (!peer) { setFollowingId(null); return; }
+    setFollowingId(peer.clientId);
+    if (peer.file) {
+      openFile(peer.file);
+      const target = peer.line || 1;
+      setTimeout(() => {
+        const view = activeViewFor(activeGroupRef.current, peer.file) || viewsRef.current.get(`0:${peer.file}`);
+        if (view) {
+          const l = view.state.doc.line(Math.min(Math.max(1, target), view.state.doc.lines));
+          view.dispatch({ selection: { anchor: l.from }, scrollIntoView: true });
+          view.focus();
+        }
+      }, 300);
+    }
+  }, [openFile, activeViewFor]);
 
   const onEditorCursor = useCallback((info, g, p) => {
     if (g === activeGroupRef.current && p === activePathRef.current) setCursor(info);
@@ -488,7 +590,13 @@ export default function Studio() {
     room.sendChat(text);
     if (reply) {
       if (settings.agentMode === 'agent') preTurnRef.current = { ...currentRef.current };
-      room.sendAgent(text, activePathRef.current, settings.agentMode);
+      const active = room.aiConfig?.active || {};
+      room.spawnAgent(text, {
+        provider: active.provider,
+        model: active.model,
+        mode: settings.agentMode,
+        speed: settings.actionSpeed,
+      });
     }
   }, [room, settings.agentMode]);
 
@@ -877,6 +985,22 @@ export default function Studio() {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [openFile]);
 
+  // Double-Esc interrupts every running agent (Skydive-style stop).
+  useEffect(() => {
+    let last = 0;
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      const now = Date.now();
+      if (now - last < 450 && room.aiAgents.some((a) => a.state === 'working')) {
+        room.aiAgents.filter((a) => a.state === 'working').forEach((a) => room.stopAgent(a.id));
+        notif.notify('All agents stopped.');
+      }
+      last = now;
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [room.aiAgents, room.stopAgent, notif]);
+
   // ---------- resizers ----------
   const startPanelResize = useCallback((e) => {
     e.preventDefault();
@@ -910,11 +1034,12 @@ export default function Studio() {
   const isHtml = activePath && (activePath.endsWith('.html') || activePath.endsWith('.htm'));
 
   const panelTabs = [
+    ['live', 'Live', <IconSparkle key="lv" width={13} height={13} />],
     ['terminal', 'Terminal', <IconTerminal key="t" width={13} height={13} />],
     ['output', 'Output', <IconOutput key="o" width={13} height={13} />],
     ['problems', 'Problems', <IconErrorCircle key="p" width={13} height={13} />],
-    ['review', 'Agent Review', <IconSparkle key="r" width={13} height={13} />],
-    ['diff', 'Diff', <IconHistory key="d" width={13} height={13} />],
+    ['review', 'Agent Review', <IconHistory key="r" width={13} height={13} />],
+    ['diff', 'Diff', <IconSplit key="d" width={13} height={13} />],
     ['replay', 'Replay', <IconBraces key="rp" width={13} height={13} />],
   ];
 
@@ -937,6 +1062,7 @@ export default function Studio() {
           onRename={renameFile}
           onJump={jumpToLine}
           onFileCtx={fileCtxMenu}
+          filePeers={filePeers}
           createSignal={createSignal}
           renameRequest={renameRequest}
         />
@@ -995,6 +1121,7 @@ export default function Studio() {
           tabs={grp.tabs}
           active={active}
           dirtySet={dirtySet}
+          filePeers={filePeers}
           onActivate={(p) => activateGroup(gi, p)}
           onClose={(p) => closeTab(p, gi)}
           onMove={(from, to) => moveTab(from, to, gi)}
@@ -1011,10 +1138,18 @@ export default function Studio() {
           cursorLine={cursor.line}
           onJump={jumpToLine}
           files={room.files}
+          presence={(
+            <PresenceBar
+              cursors={peerCursors}
+              followingId={followingId}
+              onFollow={followPeer}
+              onUnfollow={() => setFollowingId(null)}
+            />
+          )}
         />
         <div className="editor-wrap" onContextMenu={(e) => { if (!active.startsWith('~')) { e.preventDefault(); editorCtxMenu(e); } }}>
           {active === '~settings' ? (
-            <SettingsEditor settings={settings} onSet={setSetting} />
+            <SettingsEditor settings={settings} onSet={setSetting} aiConfig={room.aiConfig} onRefreshAI={room.refreshAI} />
           ) : active === '~welcome' ? (
             <WelcomeTab
               roomName={roomName}
@@ -1025,19 +1160,33 @@ export default function Studio() {
               onAgent={() => setAgentOpen(true)}
               onSettings={() => openFile('~settings')}
               onOpenFile={openFile}
+              peers={room.peers.filter((p) => p.clientId !== room.awareness.current?.clientID || p.ai)}
+              demoActive={room.demoActive}
+              onToggleDemo={room.toggleDemo}
             />
           ) : active ? (
-            <Editor
-              key={`${gi}-${active}`}
-              doc={room.doc.current}
-              awareness={room.awareness.current}
-              path={active}
-              settings={settings}
-              onReady={(p, view) => onEditorReady(p, view, gi)}
-              onCursor={(c) => onEditorCursor(c, gi, active)}
-              onSelection={(s) => onEditorSelection(s, gi, active)}
-              onSymbols={(syms) => onEditorSymbols(syms, active)}
-            />
+            <>
+              <Editor
+                key={`${gi}-${active}`}
+                doc={room.doc.current}
+                awareness={room.awareness.current}
+                path={active}
+                settings={settings}
+                liveMark={live.marks[active]}
+                annotations={room.annotations.filter((a) => a.path === active && Date.now() - (a.ts || 0) < 120000)}
+                onReady={(p, view) => onEditorReady(p, view, gi)}
+                onCursor={(c) => onEditorCursor(c, gi, active)}
+                onSelection={(s) => onEditorSelection(s, gi, active)}
+                onSymbols={(syms) => onEditorSymbols(syms, active)}
+              />
+              <EditingChip
+                typing={live.typing[active]}
+                cursors={peerCursors}
+                agentBusy={agentBusy}
+                aiPeer={aiPeer}
+                activePath={active}
+              />
+            </>
           ) : showWelcome ? (
             <WelcomeTab
               roomName={roomName}
@@ -1048,6 +1197,9 @@ export default function Studio() {
               onAgent={() => setAgentOpen(true)}
               onSettings={() => openFile('~settings')}
               onOpenFile={openFile}
+              peers={room.peers.filter((p) => p.clientId !== room.awareness.current?.clientID || p.ai)}
+              demoActive={room.demoActive}
+              onToggleDemo={room.toggleDemo}
             />
           ) : (
             <div className="editor-empty">Loading…</div>
@@ -1098,7 +1250,16 @@ export default function Studio() {
           onToggleAgent={() => setAgentOpen((v) => !v)}
           user={user}
           onSettings={() => openFile('~settings')}
-          onAccount={() => notif.notify(`You are “${user.name}” in room ${roomName}. Your color cursor is visible to all peers.`)}
+          onAccount={() => {
+            if (account) {
+              fetch('/api/auth/logout', { method: 'POST' }).then(() => {
+                notif.notify(`Signed out — you are now “${guest.name}”.`);
+                setAccount(null);
+              }).catch(() => {});
+            } else {
+              setLoginOpen(true);
+            }
+          }}
         />
 
         {sidebarOpen && !zen ? (
@@ -1109,6 +1270,14 @@ export default function Studio() {
         ) : null}
 
         <section className="editor-area">
+          {room.aiAgents.length || aiPeer ? (
+            <AgentLanes
+              agents={room.aiAgents}
+              peers={room.peers}
+              onJump={(p, l) => jumpToLine(p, l)}
+              activePath={activePath}
+            />
+          ) : null}
           <div className="groups-row">
             {groups.map(renderGroup)}
           </div>
@@ -1123,6 +1292,7 @@ export default function Studio() {
                   onClick={() => { setPanelTab(id); setPanelOpen(true); }}
                 >
                   {icon}{label}
+                  {id === 'live' && live.events.length > 0 ? <span className="badge ai">{live.events.length}</span> : null}
                   {id === 'problems' && problems.length > 0 ? <span className="badge">{problems.length}</span> : null}
                   {id === 'review' && review && review.files.length > 0 ? <span className="badge ai">{review.files.length}</span> : null}
                 </button>
@@ -1138,7 +1308,10 @@ export default function Studio() {
               <div className="panel-body">
                 {panelTabs.map(([id]) => (
                   <div key={id} style={{ display: panelTab === id ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column' }}>
-                    {id === 'terminal' ? <Terminal room={roomName} /> : null}
+                    {id === 'live' ? (
+                      <LivePanel events={live.events} agentActions={room.agentActions} onOpen={(p, l) => jumpToLine(p, l)} />
+                    ) : null}
+                    {id === 'terminal' ? <Terminal room={roomName} injected={terminalFeed} /> : null}
                     {id === 'output' ? <div className="panel-scroll"><OutputPanel execs={room.execs} onRun={() => run()} activeFile={activePath} /></div> : null}
                     {id === 'problems' ? (
                       <ProblemsPanel problems={problems} checking={checking} onRefresh={() => checkProblems(activePath)} onOpen={(p) => openFile(p, activeGroup)} onJump={jumpToLine} />
@@ -1158,19 +1331,48 @@ export default function Studio() {
         <aside className={`agent-dock ${agentOpen && !zen ? '' : 'closed'}`}>
           <div className="agent-head">
             <span>Agent Manager</span>
-            {room.agentBusy ? (
-              <span className="agent-live"><span className="pulse" />{room.agentStatus || 'working…'}</span>
+            {agentBusy ? (
+              <span className="agent-live"><span className="pulse" />{room.aiAgents.find((a) => a.state === 'working')?.name || 'working'}…</span>
             ) : aiPeer ? (
-              <span className="agent-live"><span style={{ width: 7, height: 7, borderRadius: 4, background: 'var(--ok)' }} />in room</span>
+              <span className="agent-live"><span style={{ width: 6, height: 6, borderRadius: 3, background: 'var(--ok)' }} />in room</span>
             ) : (
-              <span className="agent-live dim">idle</span>
+              <span className="agent-live dim">{room.aiAgents.length ? `${room.aiAgents.length} agent${room.aiAgents.length > 1 ? 's' : ''}` : 'idle'}</span>
             )}
           </div>
           <div className="agent-body">
             <ChatPanel
+              hub={(
+                <AIHub
+                  config={room.aiConfig}
+                  agents={room.aiAgents}
+                  bridge={room.bridgeConnected}
+                  maxAgents={settings.maxAgents}
+                  onSpawn={(task) => {
+                    if (room.aiAgents.filter((a) => a.state === 'working').length >= settings.maxAgents) {
+                      notif.notify(`Agent limit reached (${settings.maxAgents}). Wait for one to finish or raise it in Settings.`);
+                      return;
+                    }
+                    const active = room.aiConfig?.active || {};
+                    room.spawnAgent(task, {
+                      provider: active.provider, model: active.model,
+                      mode: settings.agentMode, speed: settings.actionSpeed,
+                    });
+                  }}
+                  onStop={room.stopAgent}
+                  onSetActive={(next) => {
+                    fetch('/api/ai/providers', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ active: next }),
+                    }).then(() => room.refreshAI()).catch(() => {});
+                  }}
+                  onOpenSettings={() => openFile('~settings')}
+                />
+              )}
               chat={room.chat}
               agentStatus={room.agentStatus}
-              agentBusy={room.agentBusy}
+        agentCount={room.aiAgents.length}
+              agentBusy={agentBusy}
               activeFile={activePath && !activePath.startsWith('~') ? activePath : ''}
               onSend={onSend}
               autoReply={settings.autoReply}
@@ -1193,10 +1395,22 @@ export default function Studio() {
         tabSize={settings.tabSize}
         peers={room.peers}
         aiPeer={aiPeer}
-        agentBusy={room.agentBusy}
+        agentBusy={agentBusy}
         agentStatus={room.agentStatus}
+        agentCount={room.aiAgents.length}
         autoReply={settings.autoReply}
         notifCount={notif.toasts.length}
+        voice={room.voice}
+        onJoinVoice={async () => {
+          const ok = await room.joinVoice?.();
+          if (!ok) notif.notify('Microphone unavailable — check browser permissions.', { severity: 'warn' });
+        }}
+        accountName={account?.username || null}
+        onOpenLogin={() => setLoginOpen(true)}
+        liveCount={live.events.length}
+        demoActive={room.demoActive}
+        selfId={room.awareness.current?.clientId}
+        onToggleDemo={room.toggleDemo}
         onCopyLink={copyLink}
         onOpenScm={() => { setActivityView('scm'); setSidebarOpen(true); }}
         onOpenProblems={() => { setPanelOpen(true); setPanelTab('problems'); }}
@@ -1222,6 +1436,25 @@ export default function Studio() {
         />
       ) : null}
 
+      <LoginDialog
+        open={loginOpen}
+        onClose={() => setLoginOpen(false)}
+        onAuth={(u) => { setAccount(u); notif.notify(`Signed in as ${u.username}`); }}
+      />
+
+      <Approval approvals={room.approvals} onResolve={room.resolveApproval} />
+
+      <VoicePanel
+        voice={room.voice}
+        selfUser={user}
+        onJoin={async () => {
+          const ok = await room.joinVoice?.();
+          if (!ok) notif.notify('Microphone unavailable — check browser permissions.', { severity: 'warn' });
+        }}
+        onLeave={() => room.leaveVoice?.()}
+        onToggleMute={() => room.toggleMute?.()}
+      />
+
       <ContextMenu menu={ctx.menu} onClose={ctx.close} />
       <Notifications
         toasts={notif.toasts}
@@ -1231,10 +1464,6 @@ export default function Studio() {
         onToggleCenter={() => setNotifCenterOpen(false)}
         onClearCenter={notif.clearCenter}
       />
-
-      <button className="fab mobile-only" onClick={() => setAgentOpen((v) => !v)} aria-label="Toggle agent chat">
-        <IconSparkle width={20} height={20} />
-      </button>
     </div>
   );
 }
