@@ -1,0 +1,62 @@
+'use client';
+
+import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconSplit, IconTerminal, IconBell } from './Icons.jsx';
+
+// Welcome page (VS Code Start style) shown in the first editor group when
+// no regular file is open.
+export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, onSettings, roomName, files, onOpenFile }) {
+  const recent = (files || []).slice(0, 6);
+  return (
+    <div className="welcome">
+      <div style={{ flex: '1 1 300px' }}>
+        <h1><span className="grad">CloudStudio</span></h1>
+        <div className="sub">Real-time collaborative IDE — CRDT multi-cursor, sandboxed execution, agentic AI peer.</div>
+        <h2>Start</h2>
+        <ul className="welcome-list">
+          <li className="welcome-link" onClick={onNewFile}><IconFile width={14} height={14} /> New file… <span className="kbd-note">Ctrl+N</span></li>
+          <li className="welcome-link" onClick={onOpenPalette}><IconSearch width={14} height={14} /> Go to file… <span className="kbd-note">Ctrl+P</span></li>
+          <li className="welcome-link" onClick={() => onOpenPalette('commands')}><IconRocket width={14} height={14} /> Command palette <span className="kbd-note">Ctrl+Shift+P</span></li>
+          <li className="welcome-link" onClick={onRun}><IconPlay width={14} height={14} /> Run the active file <span className="kbd-note">F5</span></li>
+          <li className="welcome-link" onClick={onAgent}><IconSparkle width={14} height={14} /> Open the Agent panel <span className="kbd-note">Ctrl+Shift+A</span></li>
+          <li className="welcome-link" onClick={onSettings}><IconGear width={14} height={14} /> Settings</li>
+        </ul>
+        {recent.length ? (
+          <>
+            <h2>Workspace files</h2>
+            <ul className="welcome-list">
+              {recent.map((f) => (
+                <li key={f} className="welcome-link" onClick={() => onOpenFile(f)}><IconFile width={14} height={14} /> {f}</li>
+              ))}
+            </ul>
+          </>
+        ) : null}
+      </div>
+      <div style={{ flex: '0 0 300px' }}>
+        <h2>Keyboard shortcuts</h2>
+        <div className="welcome-kbd">
+          <b>Ctrl+P / Ctrl+Shift+P</b><span>quick open / commands</span>
+          <b>Ctrl+B / Ctrl+J</b><span>toggle sidebar / panel</span>
+          <b>Ctrl+Shift+E/F/G/D/X</b><span>explorer / search / scm / run / extensions</span>
+          <b>Ctrl+`</b><span>terminal</span>
+          <b>Ctrl+S</b><span>save checkpoint</span>
+          <b>F5</b><span>run active file</span>
+          <b>Ctrl+Shift+O</b><span>go to symbol</span>
+          <b>Ctrl+G</b><span>go to line</span>
+          <b>Ctrl+\</b><span>split editor</span>
+          <b>Ctrl+W</b><span>close editor</span>
+          <b>Ctrl+F</b><span>find & replace (in editor)</span>
+          <b>Ctrl+K Z</b><span>zen mode</span>
+        </div>
+        <h2 style={{ marginTop: 24 }}>Agent commands</h2>
+        <div className="welcome-kbd">
+          <b><IconTerminal width={12} height={12} /> terminal</b><span>ls · cat · run · git status</span>
+          <b><IconSparkle width={12} height={12} /> agent</b><span>“add sieve.py and run it”</span>
+        </div>
+        <div className="dim" style={{ marginTop: 20, fontSize: 12, lineHeight: 1.7 }}>
+          Everything you type syncs through Yjs CRDT to every peer in room <b style={{ color: 'var(--text)' }}>{roomName}</b>.
+          <IconBell width={12} height={12} style={{ marginLeft: 4, verticalAlign: -2 }} /> Checkpoints, diffs and replay never leave the server.
+        </div>
+      </div>
+    </div>
+  );
+}

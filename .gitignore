@@ -1,0 +1,23 @@
+# dependencies
+node_modules/
+
+# build output
+.next/
+out/
+
+# runtime room data (created on first run)
+data/rooms/
+
+# dev scratch tools used during CRDT protocol testing
+devtools/
+
+# environment / secrets
+.env
+.env.local
+*.pem
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
