@@ -16,6 +16,16 @@ const MAX_ROOMS = 200;
 const MAX_BRIDGE_OUTPUT = 256 * 1024;
 const RESERVED_WIN = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
+// Group-commit window for the room event log (ms): instead of one append
+// write per event, log lines are staged in memory and coalesced into a
+// single append write per window (the classic WAL/append-log trade-off —
+// the same idea behind PostgreSQL group commit and Redis AOF everysec).
+// Checkpoints, workspace materialisation and eviction force-flush.
+const LOG_FLUSH_WINDOW_MS = 250;
+// Stage at most this many lines before an inline flush (bounds staged
+// memory under a burst).
+const FLUSH_BATCH_MAX = 64;
+
 const b64 = (buf) => Buffer.from(buf).toString('base64');
 const unb64 = (s) => new Uint8Array(Buffer.from(s, 'base64'));
 
@@ -108,6 +118,8 @@ export class Room {
     this.knownClients = new Set([this.doc.clientID]);
     this.aiTimer = null;
     this.logPath = path.join(DATA_DIR, `${sanitize(name)}.jsonl`);
+    // group-commit: staged log lines awaiting the coalescing flusher
+    this.pending = [];
     this.load();
     // attach the update handler BEFORE seeding so the seed itself is persisted
     this.doc.on('update', (update, origin) => {
@@ -145,8 +157,21 @@ export class Room {
     this.lastActivity = Date.now();
     const e = { id: this.nextId++, ts: Date.now(), ...entry };
     this.log.push(e);
-    try { fs.appendFileSync(this.logPath, JSON.stringify(e) + '\n'); } catch { /* best effort */ }
+    // group-commit: stage the serialized line; the flusher coalesces the
+    // window's events into one append write (checkpoints, workspace
+    // materialisation and eviction force-flush straight away).
+    this.pending.push(JSON.stringify(e));
+    if (this.pending.length >= FLUSH_BATCH_MAX) this.flushLog();
     return e;
+  }
+
+  // Force every staged log line onto disk now, as one append write
+  // (records are never split — whole lines, in order).
+  flushLog() {
+    if (!this.pending.length) return;
+    const chunk = this.pending.join('\n') + '\n';
+    this.pending.length = 0;
+    try { fs.appendFileSync(this.logPath, chunk); } catch { /* best effort */ }
   }
 
   seedIfNeeded() {
@@ -265,6 +290,8 @@ export class Room {
 
   saveCheckpoint(label) {
     const e = this.appendLog({ type: 'checkpoint', label: label || 'checkpoint', files: this.filesSnapshot() });
+    // a checkpoint is a recovery point: it must be on disk right away
+    this.flushLog();
     this.broadcastJson({ t: 'checkpoints', checkpoints: this.checkpoints() });
     return e;
   }
@@ -567,6 +594,10 @@ export class Room {
   // Materialise the room's files on disk so shell tools can operate on them.
   workspaceDir() {
     const dir = path.resolve(BASE_DATA_DIR, 'workspaces', sanitize(this.name));
+    // the workspace is materialised from the live doc — make the staged
+    // event log catch up first so the on-disk pair (jsonl + files) is
+    // consistent for the shell tools that operate here
+    this.flushLog();
     fs.mkdirSync(dir, { recursive: true });
     const realDir = fs.realpathSync(dir);
     const rootPrefix = realDir.endsWith(path.sep) ? realDir : realDir + path.sep;
@@ -634,6 +665,26 @@ function hasSymlinkSegment(realRoot, relPath) {
 
 const rooms = new Map();
 
+// Group-commit flusher: coalesce every room's staged log lines into one
+// append write per window. unref()'d so it never keeps the process alive
+// (the HTTP server does that); the exit hook flushes what is staged when
+// the process ends normally.
+const flushTimer = setInterval(() => {
+  for (const r of rooms.values()) r.flushLog();
+}, LOG_FLUSH_WINDOW_MS);
+flushTimer.unref();
+process.on('exit', () => {
+  for (const r of rooms.values()) r.flushLog();
+});
+// SIGTERM/SIGINT: flush the staged lines, then go down (Node would
+// otherwise terminate without running the 'exit' hook).
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    for (const r of rooms.values()) r.flushLog();
+    process.exit(0);
+  });
+}
+
 function evictIdleRooms() {
   if (rooms.size < MAX_ROOMS) return;
   const idle = [];
@@ -646,6 +697,7 @@ function evictIdleRooms() {
   for (const [k, r] of idle) {
     if (rooms.size < MAX_ROOMS) break;
     if (r.aiTimer) { clearTimeout(r.aiTimer); r.aiTimer = null; }
+    r.flushLog(); // keep every staged event before the room goes away
     try { r.awareness.destroy(); } catch { /* ignore */ }
     try { r.doc.destroy(); } catch { /* ignore */ }
     rooms.delete(k);

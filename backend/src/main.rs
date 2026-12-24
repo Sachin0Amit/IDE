@@ -66,6 +66,24 @@ async fn main() {
         .unwrap_or(3000);
 
     let app = state::AppState::new(data_dir, root.clone());
+
+    // Group-commit flusher: every room stages its log lines in memory and
+    // this thread coalesces each window's events into one append write
+    // (instead of a write syscall per CRDT update). Checkpoints, workspace
+    // materialisation and room eviction force-flush on their own.
+    {
+        let state = app.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(
+                room::LOG_FLUSH_WINDOW_MS,
+            ));
+            let rooms = state.rooms.read().unwrap();
+            for r in rooms.values() {
+                r.flush_log();
+            }
+        });
+    }
+
     if !out_dir.join("index.html").exists() {
         tracing::warn!(
             "static frontend ({}) is missing — run `npm run build` to produce it",
@@ -120,6 +138,11 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server error");
+
+    // graceful shutdown: keep every staged log line before the process ends
+    for room in app.rooms.read().unwrap().values() {
+        room.flush_log();
+    }
 }
 
 /// Reject cross-site state-changing requests (CSRF / DNS-rebinding guard).

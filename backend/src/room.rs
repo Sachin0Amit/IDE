@@ -29,6 +29,17 @@ pub const PREFIX_AWARENESS: u8 = 1;
 pub const PREFIX_SYNC_VECTOR: u8 = 2;
 pub const PREFIX_SYNC_DIFF: u8 = 3;
 
+/// Group-commit window for the room event log (ms): instead of one append
+/// write per event, log lines are staged in memory and coalesced into a
+/// single append write per window (the classic WAL/append-log trade-off —
+/// the same idea behind PostgreSQL group commit and Redis AOF everysec).
+/// Force-flushes at the durability moments (checkpoint, workspace
+/// materialisation, room eviction) keep replay semantics intact.
+pub const LOG_FLUSH_WINDOW_MS: u64 = 250;
+/// Stage at most this many lines before an inline flush (bounds staged memory
+/// under a burst).
+const FLUSH_BATCH_MAX: usize = 64;
+
 /// Message sent from the room to a socket task, which forwards it to the
 /// browser. `Close` asks the task to shut the socket down (bridge takeover).
 pub enum OutMsg {
@@ -76,6 +87,7 @@ pub struct Room {
     log: Mutex<Vec<Value>>,
     next_id: AtomicU64,
     log_file: Mutex<std::fs::File>,
+    pending: Mutex<Vec<String>>,
     conns: Mutex<HashMap<u64, ConnInfo>>,
     known: Mutex<HashSet<u64>>,
     pub bots: Mutex<HashMap<String, BotHandle>>,
@@ -275,6 +287,7 @@ impl Room {
             log: Mutex::new(log),
             next_id: AtomicU64::new(next_id + 1),
             log_file: Mutex::new(log_file),
+            pending: Mutex::new(Vec::new()),
             conns: Mutex::new(HashMap::new()),
             known: Mutex::new(known),
             bots: Mutex::new(HashMap::new()),
@@ -590,11 +603,40 @@ impl Room {
             o.insert("ts".into(), json!(ts));
         }
         log.push(entry.clone());
-        if let Ok(mut file) = self.log_file.lock() {
-            use std::io::Write;
-            let _ = writeln!(file, "{}", entry);
+        drop(log);
+        // group-commit: stage the serialized line; the background flusher
+        // coalesces the window's events into one append write (and the
+        // durability moments force-flush straight away).
+        let stage_now = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.push(entry.to_string());
+            pending.len() >= FLUSH_BATCH_MAX
+        };
+        if stage_now {
+            self.flush_log();
         }
         entry
+    }
+
+    /// Force every staged log line onto disk now, as one append write
+    /// (records are never split — whole lines, in order).
+    pub fn flush_log(&self) {
+        let lines = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let mut buf = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+        for line in lines {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        if let Ok(mut file) = self.log_file.lock() {
+            use std::io::Write;
+            let _ = file.write_all(buf.as_bytes());
+        }
     }
 
     pub fn log_len(&self) -> usize {
@@ -682,6 +724,8 @@ impl Room {
             "label": label,
             "files": Value::Object(snapshot),
         }));
+        // a checkpoint is a recovery point: it must be on disk right away
+        self.flush_log();
         self.broadcast_json(&json!({ "t": "checkpoints", "checkpoints": self.checkpoints() }), None);
         e
     }
@@ -1314,6 +1358,10 @@ impl Room {
 
     pub fn workspace_dir(&self) -> PathBuf {
         let dir = self.workspace.clone();
+        // the workspace is materialised from the live doc — make the staged
+        // event log catch up first so the on-disk pair (jsonl + files) is
+        // consistent for the shell tools that operate here
+        self.flush_log();
         let _ = std::fs::create_dir_all(&dir);
         let real_dir = match std::fs::canonicalize(&dir) {
             Ok(p) => p,
@@ -1435,5 +1483,12 @@ impl Room {
 
     pub fn on_agent_finished(&self) {
         self.broadcast_json(&json!({ "t": "agents", "agents": self.agents_roster() }), None);
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        // Room evicted (last reference gone): keep every staged event.
+        self.flush_log();
     }
 }

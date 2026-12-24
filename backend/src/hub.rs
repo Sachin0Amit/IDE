@@ -126,7 +126,14 @@ async fn run_socket(
     is_bridge: bool,
     can_write: bool,
 ) {
-    let (tx, mut rx) = mpsc::channel::<OutMsg>(256);
+    // outbound queue per socket. 1024 (was 256): a fast writer bursting
+    // hundreds of small CRDT updates while a client momentarily stalls
+    // (GC, slow rendering, constrained network) no longer disconnects the
+    // slow consumer — the Node backend buffers through TCP backpressure
+    // instead, so this keeps the two backends behaviorally closer. Still
+    // bounded, so a deliberately stalling peer cannot grow memory without
+    // limit (ping-timeout + disconnect guard that).
+    let (tx, mut rx) = mpsc::channel::<OutMsg>(1024);
     let disconnect = Arc::new(Notify::new());
     let conn_id = app.next_conn_id();
     room.add_conn(ConnInfo {
