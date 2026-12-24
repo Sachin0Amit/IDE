@@ -157,7 +157,7 @@ cloudstudio/
 
 ### Sign in
 
-Press **sign in** in the status bar (or the account button in the activity bar) to create a username/password account or sign in to an existing one. Identity is stored with scrypt-hashed passwords in `data/users.json` (gitignored) and an httpOnly session cookie, and it pins your name and colour in every room. Guests are always welcome — continue without an account and you get a random identity instead.
+Press **sign in** in the status bar (or the account button in the activity bar) to create a username/password account or sign in to an existing one. Identity is stored with scrypt-hashed passwords in `data/users.json` (gitignored) and an httpOnly session cookie, and it pins your name and colour in every room. **Editing, chat, voice, running code and the terminal require a signed-in account** — guests can browse rooms read-only (watch peers, cursors and the live feed, and see the AI work) and can sign in at any time from the account button to start editing.
 
 ### Voice conference
 
@@ -184,7 +184,7 @@ No Rust toolchain? The Node fallback still works: `npm run build:node && npm sta
 
 For development: `npm run dev` (in-process Next dev server through the legacy Node backend).
 
-## Desktop installers (Linux & Windows)
+## Desktop installers (Linux, Windows & macOS)
 
 CloudStudio IDE ships as a **Tauri v2** desktop application (`src-tauri/`) that bundles the static frontend (`out/`) and the Rust backend (`cloudstudio-server`) sidecar. At launch it binds strictly to `127.0.0.1` on an ephemeral free port, stores user data in your OS app-data directory, and cleanly stops the backend when you close the window.
 
@@ -195,20 +195,26 @@ npm install
 npm run build:desktop
 ```
 
+The script auto-detects your host target triple and builds a native installer for the platform you are on. The macOS icon (`icon.icns`) is generated automatically from the PNG icon set — nothing binary is committed.
+
 Outputs:
 - **Linux** (`src-tauri/target/release/bundle/`): `.deb`, `.rpm`, and `.AppImage`
   - Debian/Ubuntu prerequisites: `sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libfuse2 xdg-utils librsvg2-dev patchelf libssl-dev build-essential libxdo-dev rpm`
   - Fedora prerequisites: `sudo dnf install webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel librsvg2-devel openssl-devel rpm-build`
 - **Windows** (`src-tauri/target/release/bundle/`): NSIS setup installer (`.exe`) and `.msi` (installs WebView2 automatically if missing)
   - Prerequisites: Node.js ≥ 18, Rust (MSVC toolchain), and Visual Studio Build Tools with C++ workload
+- **macOS** (`src-tauri/target/release/bundle/`): `.app` bundle and `.dmg` disk image (universal sidecars are built per-architecture: run the script on an Intel or Apple Silicon Mac for that platform's build)
+  - Prerequisites: Node.js ≥ 18, Rust toolchain, and Xcode Command Line Tools (`xcode-select --install`)
 
 ### Automated releases (GitHub Actions)
 
-`.github/workflows/desktop-release.yml` builds native Linux and Windows installers in CI on manual dispatch (`workflow_dispatch`) or whenever you push a version tag (`git tag v1.0.0 && git push --tags`), attaching `.deb`, `.rpm`, `.AppImage`, `.exe`, and `.msi` files to the GitHub Release. It uses least-privilege `contents: read` permissions by default (scoping `contents: write` strictly to the `release` job), validates `vX.Y.Z` tag format, installs `libayatana-appindicator3-dev`, `libfuse2`, and `xdg-utils` on Ubuntu 22.04, and sets `APPIMAGE_EXTRACT_AND_RUN=1` for headless AppImage bundling.
+`.github/workflows/desktop-release.yml` builds native installers on **four runners** — Ubuntu 22.04, Windows, and macOS (both Apple Silicon `macos-14` and Intel `macos-13`) — in CI on manual dispatch (`workflow_dispatch`) or whenever you push a version tag (`git tag v1.0.0 && git push --tags`), attaching `.deb`, `.rpm`, `.AppImage`, `.exe`, `.msi`, `.dmg`, and `.app.tar.gz` files to the GitHub Release. It uses least-privilege `contents: read` permissions by default (scoping `contents: write` strictly to the `release` job), validates `vX.Y.Z` tag format, installs `libayatana-appindicator3-dev`, `libfuse2`, and `xdg-utils` on Ubuntu 22.04, sets `APPIMAGE_EXTRACT_AND_RUN=1` for headless AppImage bundling, and pins the Tauri CLI (`npm install --no-save @tauri-apps/cli@2.13.1`) for hermetic builds.
+
+> **Note:** macOS builds are unsigned in CI. When you open the `.app` for the first time, right-click it and choose **Open** (or run `xattr -d com.apple.quarantine /Applications/CloudStudio IDE.app`) to bypass Gatekeeper, then confirm. The `.dmg` installs the same bundle.
 
 > **Note:** On desktop, configure AI providers in **Settings → AI Providers** (or via environment variables). The sandboxed Z.AI Node helper is only used when running from the repo checkout with Node installed.
 
-Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end.
+Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end. The script registers its own throw-away account first (writes require a session), then passes the cookie on the API calls and the WebSocket upgrade exactly like a signed-in browser. The runner stress test `node scripts/stress-languages.mjs` signs in the same way.
 
 ### AI
 

@@ -31,8 +31,6 @@ const NOTES: [&str; 6] = [
 ];
 
 pub struct BotHandle {
-    pub name: String,
-    pub color: String,
     pub aw: Arc<Awareness>,
     pub client_id: u64,
     pub alive: Arc<AtomicBool>,
@@ -89,8 +87,6 @@ pub fn start_demo(room: &Arc<Room>, count: Option<u64>) -> Vec<String> {
         room.bots.lock().unwrap().insert(
             def.0.to_string(),
             BotHandle {
-                name: def.0.to_string(),
-                color: def.1.to_string(),
                 aw,
                 client_id,
                 alive,

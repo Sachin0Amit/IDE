@@ -3,6 +3,9 @@
 // success paths, runtime errors, compile errors, timeouts, output caps,
 // the syntax checker, and a concurrent burst of mixed-language runs.
 //
+// Writes require an authenticated session, so this signs in first and passes
+// the cookie on both the WebSocket (seeding) and the REST calls.
+//
 //   node scripts/stress-languages.mjs     # server must be on :3000
 const HTTP = process.env.SMOKE_HTTP || 'http://127.0.0.1:3000';
 const WS_URL = process.env.SMOKE_WS || 'ws://127.0.0.1:3000/ws';
@@ -27,16 +30,22 @@ async function waitFor(fn, timeoutMs = 15_000) {
   return false;
 }
 
+let COOKIE = '';
+
 async function api(urlPath, body) {
   const res = await fetch(HTTP + urlPath, {
     method: body ? 'POST' : 'GET',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(COOKIE ? { Cookie: COOKIE } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
-  return { status: res.status, data };
+  const setCookie = res.headers.get('set-cookie') || '';
+  return { status: res.status, data, cookie: setCookie.split(';')[0] };
 }
 
 async function runFile(filePath) {
@@ -44,11 +53,19 @@ async function runFile(filePath) {
 }
 
 async function main() {
-  console.log(`room: ${ROOM}\n`);
-  console.log('[0] seed the room with test programs in every language');
+  console.log(`room: ${ROOM}`);
+  const user = 'stress_' + Math.random().toString(36).slice(2, 8);
+  const reg = await api('/api/auth/register', { username: user, password: 'secret12' });
+  if (!reg.data?.ok || !reg.cookie) throw new Error(`could not register writer account: ${JSON.stringify(reg.data)}`);
+  COOKIE = reg.cookie;
+  console.log(`signed in as ${user}`);
+
+  console.log('\n[0] seed the room with test programs in every language');
   const { WebSocket } = await import('ws');
   const Y = await import('yjs');
-  const ws = new WebSocket(`${WS_URL}?room=${ROOM}&name=Seeder&color=%23fff`);
+  const ws = new WebSocket(`${WS_URL}?room=${ROOM}&name=Seeder&color=%23fff`, {
+    headers: { Cookie: COOKIE },
+  });
   const doc = new Y.Doc();
   let serverVector = null;
   let gotHello = false;

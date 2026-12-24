@@ -3,6 +3,11 @@
 // verify CRDT convergence, presence, chat, voice signalling, the
 // stale-struct guard, the sandboxed runner (rust), auth and optionally agents.
 //
+// Since the auth hardening, every write (Yjs updates, chat, voice, and the
+// mutating REST endpoints) requires a signed-in session, so this test signs
+// in first and passes the session cookie on both the API calls and the
+// WebSocket upgrade (exactly what a signed-in browser does).
+//
 //   node scripts/protocol-smoke.mjs            # assumes the server on :3000
 //   node scripts/protocol-smoke.mjs --with-ai  # also run live AI agent checks
 import { spawnSync } from 'node:child_process';
@@ -41,8 +46,12 @@ function safeSend(ws, data) {
   return false;
 }
 
-function connect(name, color) {
-  const ws = new WebSocket(`${WS_URL}?room=${ROOM}&name=${encodeURIComponent(name)}&color=${encodeURIComponent(color)}`);
+function connect(name, color, cookie) {
+  const headers = cookie ? { Cookie: cookie } : undefined;
+  const ws = new WebSocket(
+    `${WS_URL}?room=${ROOM}&name=${encodeURIComponent(name)}&color=${encodeURIComponent(color)}`,
+    { headers }
+  );
   const doc = new Y.Doc();
   const awareness = new Awareness(doc);
   const state = {
@@ -123,6 +132,12 @@ function hasRustc() {
 
 async function main() {
   console.log(`room: ${ROOM}`);
+  console.log('\n[0] sign in (writes require an authenticated session)');
+  const writer = 'smoke_' + Math.random().toString(36).slice(2, 8);
+  const reg = await api('/api/auth/register', { username: writer, password: 'secret12' });
+  ok('register writer account', reg.data?.ok === true && !!reg.cookie, JSON.stringify(reg.data).slice(0, 200));
+  const COOKIE = reg.cookie;
+
   console.log('\n[1] health + room api');
   const health = await api('/api/health');
   const serverKind = health.data?.server;
@@ -131,8 +146,8 @@ async function main() {
   ok('room api lists seeded files', Array.isArray(roomInfo.data?.files) && roomInfo.data.files.length > 0);
 
   console.log('\n[2] two clients connect, CRDT converges');
-  const alice = connect('Alice', '#5b9dff');
-  const bob = connect('Bob', '#2dd4a7');
+  const alice = connect('Alice', '#5b9dff', COOKIE);
+  const bob = connect('Bob', '#2dd4a7', COOKIE);
   ok('alice hello', await waitFor('hello', () => !!alice.hello));
   ok('bob hello', await waitFor('hello', () => !!bob.hello));
   ok('hello carries epoch + chat + checkpoints', typeof alice.hello?.epoch === 'string' && Array.isArray(alice.hello?.chat) && Array.isArray(alice.hello?.checkpoints));
@@ -182,7 +197,12 @@ async function main() {
   const evil = new Y.Doc();
   evil.getMap('files').set('evil.js', 1);
   evil.getText('file:evil.js').insert(0, 'stale content from a dead page');
-  const evilWs = new WebSocket(`${WS_URL}?room=${ROOM}&name=Evil&color=%23ff0000`);
+  // Authenticated like the others, but never sends `register` — the update
+  // must be dropped by the known-client guard, not by the auth check.
+  const evilWs = new WebSocket(
+    `${WS_URL}?room=${ROOM}&name=Evil&color=%23ff0000`,
+    { headers: { Cookie: COOKIE } }
+  );
   evilWs.on('error', () => { /* expected if server closes */ });
   await new Promise((resolve, reject) => {
     evilWs.once('open', resolve);
@@ -198,18 +218,18 @@ async function main() {
   if (serverKind === 'node' && !hasRustc()) {
     console.log(' skip rust runner check (node backend without rustc installed)');
   } else {
-    const run = await api('/api/run', { room: ROOM, path: 'smoke.rs', name: 'Alice' });
+    const run = await api('/api/run', { room: ROOM, path: 'smoke.rs', name: 'Alice' }, COOKIE);
     ok('rust file executes', run.data?.ok === true && (run.data?.output || '').includes('hello from the smoke test'), JSON.stringify(run.data).slice(0, 200));
     ok('exec event broadcast to peers', await waitFor('exec', () => bob.execs.some((m) => m.msg?.path === 'smoke.rs')));
   }
-  const runPy = await api('/api/run', { room: ROOM, path: 'hello.py', name: 'Alice' });
+  const runPy = await api('/api/run', { room: ROOM, path: 'hello.py', name: 'Alice' }, COOKIE);
   ok('python file executes', runPy.data?.ok === true, JSON.stringify(runPy.data).slice(0, 200));
 
   console.log('\n[8] checkpoints + terminal + preview + replay');
-  const cp = await api('/api/checkpoint', { room: ROOM, label: 'smoke checkpoint' });
+  const cp = await api('/api/checkpoint', { room: ROOM, label: 'smoke checkpoint' }, COOKIE);
   ok('checkpoint saved', cp.data?.ok === true && cp.data?.checkpoints?.some((c) => c.label === 'smoke checkpoint'));
   ok('checkpoint broadcast to peers', await waitFor('checkpoints', () => bob.checkpoints?.checkpoints?.some((c) => c.label === 'smoke checkpoint')));
-  const term = await api('/api/terminal', { room: ROOM, cmd: 'ls' });
+  const term = await api('/api/terminal', { room: ROOM, cmd: 'ls' }, COOKIE);
   ok('terminal ls lists files', (term.data?.output || '').includes('smoke.rs'));
   const prev = await fetch(`${HTTP}/api/preview?room=${ROOM}&path=index.html`, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -220,18 +240,18 @@ async function main() {
 
   console.log('\n[9] auth: register, cookie session, me, logout');
   const user = 'smoke_' + Math.random().toString(36).slice(2, 8);
-  const reg = await api('/api/auth/register', { username: user, password: 'secret12' });
-  ok('register returns user', reg.data?.ok === true && reg.data?.user?.username === user);
-  const me = await api('/api/auth/me', null, reg.cookie);
+  const reg2 = await api('/api/auth/register', { username: user, password: 'secret12' });
+  ok('register returns user', reg2.data?.ok === true && reg2.data?.user?.username === user);
+  const me = await api('/api/auth/me', null, reg2.cookie);
   ok('me returns the session user', me.data?.user?.username === user);
   const bad = await api('/api/auth/login', { username: user, password: 'wrong-pass' });
   ok('wrong password rejected', bad.data?.ok === false);
-  const out = await api('/api/auth/logout', {}, reg.cookie);
+  const out = await api('/api/auth/logout', {}, reg2.cookie);
   ok('logout ok', out.data?.ok === true);
 
   if (WITH_AI) {
     console.log('\n[10] legacy AI agent (Z.AI) round trip');
-    const agent = await api('/api/agent', { room: ROOM, message: 'Reply with exactly: smoke-ready', mode: 'ask' });
+    const agent = await api('/api/agent', { room: ROOM, message: 'Reply with exactly: smoke-ready', mode: 'ask' }, COOKIE);
     ok('agent accepted (202)', agent.status === 202);
     const gotDone = await waitFor('legacy agent done', () =>
       bob.chats.some((m) => m.msg?.role === 'ai') && bob.agentEvents.some((e) => e.t === 'agent-done'), 90000);
@@ -240,7 +260,7 @@ async function main() {
     ok('legacy agent replied cleanly without error', gotDone && !hasLegacyErr, aiMsgs.join(' | ').slice(0, 200));
 
     console.log('\n[11] multi-agent engine (spawn → status → done)');
-    const spawn = await api('/api/ai/agents', { room: ROOM, task: 'Say "smoke agents work" and do nothing else. Use {"say": "...", "actions": []}.', speed: 'fast' });
+    const spawn = await api('/api/ai/agents', { room: ROOM, task: 'Say "smoke agents work" and do nothing else. Use {"say": "...", "actions": []}.', speed: 'fast' }, COOKIE);
     const agentId = spawn.data?.agent?.id;
     ok('agent spawned', spawn.data?.ok === true && !!agentId);
     ok('agent turn events streamed', await waitFor('agent events', () =>
@@ -254,11 +274,11 @@ async function main() {
   }
 
   console.log('\n[12] demo bots');
-  const demo = await api('/api/demo', { room: ROOM, on: true, count: 2 });
+  const demo = await api('/api/demo', { room: ROOM, on: true, count: 2 }, COOKIE);
   ok('demo bots started', demo.data?.ok === true && demo.data?.bots?.length === 2);
   const roster = await api(`/api/ai/agents?room=${ROOM}`);
   ok('agents roster endpoint works', Array.isArray(roster.data?.agents));
-  await api('/api/demo', { room: ROOM, on: false });
+  await api('/api/demo', { room: ROOM, on: false }, COOKIE);
   ok('demo bots stopped', (await api(`/api/demo?room=${ROOM}`)).data?.active === false);
 
   alice.ws.close();

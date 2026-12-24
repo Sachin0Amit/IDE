@@ -144,7 +144,7 @@ enum IpClass {
 }
 
 fn classify_ip(ip: std::net::IpAddr) -> IpClass {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv6Addr};
     match ip {
         IpAddr::V4(v4) => {
             let blocked = v4.is_unspecified()

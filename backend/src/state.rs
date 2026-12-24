@@ -15,8 +15,6 @@ use std::time::Instant;
 pub struct AppState {
     pub rooms: RwLock<HashMap<String, Arc<Room>>>,
     pub data_dir: PathBuf,
-    pub out_dir: PathBuf,
-    pub root: PathBuf,
     pub ai: Arc<AiHub>,
     pub auth: Auth,
     pub scrypt_sem: Arc<tokio::sync::Semaphore>,
@@ -35,17 +33,15 @@ const MAX_CACHED_ROOMS: usize = 200;
 const WS_SLOTS_PER_IP: usize = 24;
 
 impl AppState {
-    pub fn new(data_dir: PathBuf, out_dir: PathBuf, root: PathBuf) -> Arc<AppState> {
+    pub fn new(data_dir: PathBuf, root: PathBuf) -> Arc<AppState> {
         let _ = std::fs::create_dir_all(&data_dir);
         Arc::new(AppState {
             rooms: RwLock::new(HashMap::new()),
-            ai: Arc::new(AiHub::new(&data_dir, root.clone())),
+            ai: Arc::new(AiHub::new(&data_dir, root)),
             auth: Auth::new(&data_dir),
             scrypt_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             run_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             data_dir,
-            out_dir,
-            root,
             conn_counter: AtomicU64::new(1),
             started: Instant::now(),
             rate: Mutex::new(HashMap::new()),

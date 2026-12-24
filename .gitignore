@@ -34,9 +34,13 @@ backend/target/
 # runtime account store + session secret (never commit)
 data/users.json
 data/session-secret
+data/sessions.json
 
 # Tauri desktop build artifacts (staged by scripts/build-desktop.mjs)
 src-tauri/target/
 src-tauri/binaries/
 src-tauri/resources/
 src-tauri/gen/
+
+# macOS icon container: regenerated from the PNG set by build-desktop.mjs
+src-tauri/icons/icon.icns

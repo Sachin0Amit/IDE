@@ -119,6 +119,12 @@ export default function Studio() {
   // hydrate after mount to avoid text mismatches.
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
+  // drive time-dependent UI (annotation 2-minute TTL expiry) even when nothing else changes
+  const [clockTick, setClockTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setClockTick((t) => t + 1), 15_000);
+    return () => clearInterval(id);
+  }, []);
   const [guest] = useState(() => (typeof window === 'undefined' ? { name: 'Ada', color: COLORS[0] } : getUser()));
   const [account, setAccount] = useState(null);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -319,7 +325,8 @@ export default function Studio() {
       (map[a.path] ||= []).push(a);
     }
     return map;
-  }, [room.annotations]);
+    // clockTick re-evaluates the TTL even when no new annotations arrive
+  }, [room.annotations, clockTick]);
 
   const filePeers = useMemo(
     () => peersByFile(room.peers, room.awarenessState?.clientID),
@@ -495,11 +502,16 @@ export default function Studio() {
     return candidates.find((v) => v && !v.isDestroyed) || null;
   }, []);
 
-  // auto-open the first file
+  // auto-open the first file once per session (not again after the user
+  // deliberately closes every tab or deletes their last open file)
+  const autoOpenedRef = useRef(false);
   useEffect(() => {
-    if (room.files.length === 0) return;
+    if (room.files.length === 0 || autoOpenedRef.current) return;
     const g0 = groupsRef.current[0];
-    if (g0 && g0.tabs.length === 0) openFile(room.files[0], 0);
+    if (g0 && g0.tabs.length === 0) {
+      autoOpenedRef.current = true;
+      openFile(room.files[0], 0);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room.files]);
 
@@ -950,8 +962,10 @@ export default function Studio() {
   }, [room, settings.agentMode, settings.actionSpeed, settings.maxAgents, notif]);
 
   const onSend = useCallback((text, reply) => {
-    room.sendChat(text);
-    if (reply) spawnAgentSafe(text);
+    const sent = room.sendChat(text);
+    if (reply && sent) spawnAgentSafe(text);
+    // return false while disconnected so the chat input keeps the draft
+    return sent;
   }, [room, spawnAgentSafe]);
 
   // ---------- replace all (search view) ----------

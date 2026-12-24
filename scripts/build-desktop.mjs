@@ -1,4 +1,4 @@
-// Build CloudStudio IDE as an installable desktop app (Tauri v2) for Linux or Windows.
+// Build CloudStudio IDE as an installable desktop app (Tauri v2) for Linux, Windows or macOS.
 //
 // Usage:
 //   npm run build:desktop
@@ -11,7 +11,7 @@
 //   3. Stage the frontend into src-tauri/resources/out/ and the backend binary
 //      into src-tauri/binaries/cloudstudio-server-<target-triple>[.exe]
 //   4. Invoke Tauri CLI to compile and package native installers
-//      (.deb / .rpm / .AppImage on Linux, .exe / .msi on Windows).
+//      (.deb / .rpm / .AppImage on Linux, .exe / .msi on Windows, .dmg + .app on macOS).
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -93,6 +93,35 @@ function resolveTauriCommand() {
   return { cmd: npx, prefix: ['-y', '@tauri-apps/cli@2'] };
 }
 
+// macOS bundling needs icons/icon.icns. It is not committed (binary file);
+// build it from the PNG icon set already in the repository. The container
+// format is trivial: 'ICNS' + u32 BE total length + (type + u32 BE length +
+// PNG data) chunks. macOS renders the PNG payloads directly. Regenerate the
+// full 7-size set locally with `python3 scripts/make-icns.py` (optional).
+function ensureMacIcon() {
+  const iconsDir = path.join(root, 'src-tauri', 'icons');
+  const icnsPath = path.join(iconsDir, 'icon.icns');
+  if (fs.existsSync(icnsPath) && fs.statSync(icnsPath).size > 0) return;
+  const entries = [
+    ['32x32.png', 'icp5'], // 32pt
+    ['128x128.png', 'ic07'], // 128pt
+    ['128x128@2x.png', 'ic08'], // 256pt
+    ['icon.png', 'ic09'], // 512pt
+  ];
+  const chunks = [];
+  for (const [name, type] of entries) {
+    const data = fs.readFileSync(path.join(iconsDir, name));
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(8 + data.length, 0);
+    chunks.push(Buffer.concat([Buffer.from(type, 'ascii'), len, data]));
+  }
+  const body = Buffer.concat(chunks);
+  const total = Buffer.alloc(4);
+  total.writeUInt32BE(8 + body.length, 0);
+  fs.writeFileSync(icnsPath, Buffer.concat([Buffer.from('ICNS', 'ascii'), total, body]));
+  console.log('generated src-tauri/icons/icon.icns from the PNG icon set');
+}
+
 const explicitTarget = flagValue('--target');
 const targetTriple = explicitTarget || detectHostTriple();
 const isWindowsTarget = targetTriple.includes('windows');
@@ -136,6 +165,9 @@ fs.rmSync(resOutDir, { recursive: true, force: true });
 fs.mkdirSync(path.dirname(resOutDir), { recursive: true });
 fs.cpSync(outDir, resOutDir, { recursive: true });
 console.log(`staged frontend: ${path.relative(root, resOutDir)}`);
+
+// The macOS bundle icon must exist before Tauri bundles (regenerated on demand).
+ensureMacIcon();
 
 const tauri = resolveTauriCommand();
 const noBundle = hasFlag('--no-bundle');

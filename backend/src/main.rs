@@ -65,7 +65,7 @@ async fn main() {
         .and_then(|p| p.parse().ok())
         .unwrap_or(3000);
 
-    let app = state::AppState::new(data_dir, out_dir.clone(), root.clone());
+    let app = state::AppState::new(data_dir, root.clone());
     if !out_dir.join("index.html").exists() {
         tracing::warn!(
             "static frontend ({}) is missing — run `npm run build` to produce it",
