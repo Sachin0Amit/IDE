@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import { useRoom } from '../lib/useRoom';
@@ -17,7 +18,9 @@ import ChatPanel from './ChatPanel';
 import OutputPanel from './OutputPanel';
 import Terminal from './Terminal';
 import DiffPanel, { diffLines } from './DiffPanel';
-import ReplayPanel from './ReplayPanel';
+// Rarely-opened secondary views load on interaction, keeping their code out
+// of the initial bundle (settings view and the replay timeline).
+const ReplayPanel = dynamic(() => import('./ReplayPanel'));
 import LivePanel from './LivePanel';
 import { PresenceBar, EditingChip } from './Presence';
 import AIHub from './AIHub';
@@ -31,7 +34,7 @@ import TitleBar from './TitleBar';
 import ActivityBar from './ActivityBar';
 import TabBar from './TabBar';
 import Breadcrumbs from './Breadcrumbs';
-import SettingsEditor from './SettingsEditor';
+const SettingsEditor = dynamic(() => import('./SettingsEditor'));
 import WelcomeTab from './WelcomeTab';
 import Notifications, { useNotifications } from './Notifications';
 import ContextMenu, { useContextMenu } from './ContextMenu';

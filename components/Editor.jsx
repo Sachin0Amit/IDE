@@ -4,12 +4,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { EditorView, basicSetup } from 'codemirror';
 import { lineNumbers, highlightActiveLineGutter } from '@codemirror/view';
 import { EditorState, Compartment } from '@codemirror/state';
-import { javascript } from '@codemirror/lang-javascript';
-import { python } from '@codemirror/lang-python';
-import { html } from '@codemirror/lang-html';
-import { css } from '@codemirror/lang-css';
-import { json } from '@codemirror/lang-json';
-import { markdown } from '@codemirror/lang-markdown';
 import { indentUnit } from '@codemirror/language';
 import { yCollab } from 'y-codemirror.next';
 import { cmTheme, THEMES } from '../lib/themes';
@@ -22,22 +16,60 @@ const wrapComp = new Compartment();
 const tabComp = new Compartment();
 const lineNumComp = new Compartment();
 const themeComp = new Compartment();
+const langComp = new Compartment();
 
 function safeTabSize(n) {
   const v = Math.trunc(Number(n));
   return Number.isFinite(v) && v >= 1 ? Math.min(16, v) : 2;
 }
 
-function langFor(path) {
+// Language support is loaded on demand: the @codemirror/lang-* packages
+// (plus their Lezer grammars) are the largest group of modules in the
+// initial bundle, and a session typically opens only a couple of file
+// types. Splitting them out of the main chunk keeps the first paint light
+// without changing editor behaviour — the highlighter simply kicks in a
+// few milliseconds after the view mounts (per CodeMirror's own bundling
+// guidance to dynamically load language support packages).
+const langCache = new Map();
+
+function langKey(path) {
   const ext = String(path).split('.').pop().toLowerCase();
-  if (ext === 'js' || ext === 'mjs' || ext === 'cjs' || ext === 'jsx') return javascript({ jsx: ext === 'jsx' });
-  if (ext === 'ts' || ext === 'tsx') return javascript({ typescript: true, jsx: ext === 'tsx' });
-  if (ext === 'py') return python();
-  if (ext === 'html' || ext === 'htm') return html();
-  if (ext === 'css') return css();
-  if (ext === 'json') return json();
-  if (ext === 'md' || ext === 'markdown') return markdown();
-  return [];
+  if (ext === 'js' || ext === 'mjs' || ext === 'cjs') return 'js';
+  if (ext === 'jsx') return 'jsx';
+  if (ext === 'ts') return 'ts';
+  if (ext === 'tsx') return 'tsx';
+  if (ext === 'py') return 'py';
+  if (ext === 'html' || ext === 'htm') return 'html';
+  if (ext === 'css') return 'css';
+  if (ext === 'json') return 'json';
+  if (ext === 'md' || ext === 'markdown') return 'md';
+  return null;
+}
+
+function langFactory(key) {
+  switch (key) {
+    case 'js': return import('@codemirror/lang-javascript').then((m) => m.javascript());
+    case 'jsx': return import('@codemirror/lang-javascript').then((m) => m.javascript({ jsx: true }));
+    case 'ts': return import('@codemirror/lang-javascript').then((m) => m.javascript({ typescript: true }));
+    case 'tsx': return import('@codemirror/lang-javascript').then((m) => m.javascript({ typescript: true, jsx: true }));
+    case 'py': return import('@codemirror/lang-python').then((m) => m.python());
+    case 'html': return import('@codemirror/lang-html').then((m) => m.html());
+    case 'css': return import('@codemirror/lang-css').then((m) => m.css());
+    case 'json': return import('@codemirror/lang-json').then((m) => m.json());
+    case 'md': return import('@codemirror/lang-markdown').then((m) => m.markdown());
+    default: return Promise.resolve([]);
+  }
+}
+
+function langFor(path) {
+  const key = langKey(path);
+  if (!key) return Promise.resolve([]);
+  let p = langCache.get(key);
+  if (!p) {
+    p = langFactory(key);
+    langCache.set(key, p);
+  }
+  return p;
 }
 
 // Language-agnostic outline extraction (functions / classes / variables).
@@ -122,7 +154,7 @@ export default function Editor({
       doc: ytext.toString(),
       extensions: [
         basicSetup,
-        langFor(path),
+        langComp.of([]),
         fontSizeComp.of(EditorView.theme({ '&': { fontSize: `${settings.fontSize || 13}px` } })),
         wrapComp.of(settings.wordWrap ? EditorView.lineWrapping : []),
         tabComp.of([EditorState.tabSize.of(tabWidth), indentUnit.of(' '.repeat(tabWidth))]),
@@ -155,7 +187,18 @@ export default function Editor({
     setView(v);
     readyRef.current?.(path, v);
     symbolsRef.current?.(extractSymbols(v.state.doc.toString()));
+    // Bring in the matching language package and enable highlighting once
+    // it arrives. If the file is closed (or switched) before the chunk
+    // lands, the guard below drops the stale reconfiguration.
+    let langLive = true;
+    langFor(path).then((ext) => {
+      if (!langLive) return;
+      const cur = viewRef.current;
+      if (!cur || cur.isDestroyed || cur !== v) return;
+      cur.dispatch({ effects: langComp.reconfigure(ext) });
+    }).catch(() => { /* offline / load failure: keep plain editing */ });
     return () => {
+      langLive = false;
       if (symTimerRef.current) { clearTimeout(symTimerRef.current); symTimerRef.current = null; }
       if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
       disposeRef.current?.(path, v);
