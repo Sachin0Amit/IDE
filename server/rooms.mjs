@@ -42,6 +42,41 @@ export function isValidPath(p) {
   return p.split('/').every((s) => !!s && s !== '.' && s !== '..');
 }
 
+// ---------- project templates ----------
+// server/templates.json is the single source of truth shared by BOTH backends
+// (the Rust one include_str!s the same file). A room whose name is exactly a
+// template id, or `<template id>-<token>` (token: 4+ chars of [A-Za-z0-9_]),
+// seeds from that template instead of the demo files — room creation stays
+// passive (a GET creates the room), so no write auth is needed to start one.
+const TEMPLATES = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('./templates.json', import.meta.url), 'utf8'));
+  } catch {
+    return {};
+  }
+})();
+
+export function templateFor(name) {
+  if (typeof name !== 'string' || !name) return null;
+  for (const id of Object.keys(TEMPLATES)) {
+    if (name === id) return { id, files: TEMPLATES[id].files };
+    const rest = name.slice(id.length + 1);
+    if (name.startsWith(id + '-') && rest.length >= 4 && /^[A-Za-z0-9_]+$/.test(rest)) {
+      return { id, files: TEMPLATES[id].files };
+    }
+  }
+  return null;
+}
+
+export function templateList() {
+  return Object.entries(TEMPLATES).map(([id, t]) => ({
+    id,
+    label: t.label || id,
+    description: t.description || '',
+    files: Object.keys(t.files || {}).sort(),
+  }));
+}
+
 const DEMO_FILES = {
   'hello.py': `# Welcome to CloudStudio — a real-time collaborative code editor\n# Open this same URL in another tab (or on your phone) and watch the cursors.\n#\n# Ask the AI peer to change this file from the Agent panel on the right.\n\ndef greet(name: str) -> str:\n    return f"Hello, {name}! Welcome to the collaborative sandbox."\n\n\ndef fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n\nif __name__ == "__main__":\n    print(greet("builder"))\n    print("fib(10) =", fib(10))\n`,
   'app.js': `// A tiny playground. Press "Run" in the toolbar to execute it.\nconst numbers = [3, 1, 4, 1, 5, 9, 2, 6];\n\nconst total = numbers.reduce((a, b) => a + b, 0);\nconst evens = numbers.filter((n) => n % 2 === 0);\n\nconsole.log("numbers:", numbers.join(", "));\nconsole.log("sum:", total);\nconsole.log("evens:", evens.join(", "));\nconsole.log("sorted:", [...numbers].sort((a, b) => a - b).join(", "));\n`,
@@ -117,13 +152,15 @@ export class Room {
   seedIfNeeded() {
     const files = this.doc.getMap('files');
     if (files.size > 0) return;
+    const tpl = templateFor(this.name);
+    const seed = tpl ? tpl.files : DEMO_FILES;
     this.doc.transact(() => {
-      for (const [p, content] of Object.entries(DEMO_FILES)) {
+      for (const [p, content] of Object.entries(seed)) {
         files.set(p, 1);
         this.doc.getText(`file:${p}`).insert(0, content);
       }
     }, 'system');
-    this.appendLog({ type: 'system', text: 'workspace seeded' });
+    this.appendLog({ type: 'system', text: tpl ? `workspace seeded from template "${tpl.id}"` : 'workspace seeded' });
   }
 
   // ---------- files ----------

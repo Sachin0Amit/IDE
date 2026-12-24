@@ -14,6 +14,7 @@ function icon(paths, extra = {}) {
 
 // ---------- activity bar / workbench ----------
 export const IconFiles = icon(<><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z" /><path d="M14 3v5h5" /><path d="M9 13h6M9 17h4" /></>);
+export const IconLayers = icon(<><path d="M12 2 2 7l10 5 10-5-10-5z" /><path d="m2 12 10 5 10-5" /><path d="m2 17 10 5 10-5" /></>);
 export const IconSearch = icon(<><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5 21 21" /></>);
 export const IconGitBranch = icon(<><circle cx="6" cy="6" r="2.6" /><circle cx="6" cy="18" r="2.6" /><circle cx="18" cy="9" r="2.6" /><path d="M6 8.6v6.8M18 11.6a6 6 0 0 1-6 6H8.6" /><path d="M18 6.4V4" /></>);
 export const IconDebug = icon(<><circle cx="12" cy="13" r="5" /><path d="M12 8V5M8.5 6.5 10 8M15.5 6.5 14 8" /><path d="M7 13H4M20 13h-3M8.4 17 6 19M15.6 17 18 19" /><path d="M10 12.2v1.6M14 12.2v1.6" /></>);

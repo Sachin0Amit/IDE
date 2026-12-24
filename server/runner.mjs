@@ -78,7 +78,11 @@ function prefixRel(relEntry) {
 // Languages the sandbox can actually run, with the command needed per entry.
 const LANGS = {
   javascript: { exts: ['js', 'mjs', 'cjs'], kind: 'interpreted', cmd: (f) => ['node', [f]] },
-  python: { exts: ['py'], kind: 'interpreted', cmd: (f) => [resolvePython(), ['-I', f]] },
+  // -B (no .pyc), -s (no user-site), -E (ignore PYTHON* env) — keeps the
+  // workspace dir on sys.path so multi-file projects can import siblings,
+  // while staying hermetic (same isolation goals as -I without its
+  // sys.path stripping).
+  python: { exts: ['py'], kind: 'interpreted', cmd: (f) => [resolvePython(), ['-B', '-s', '-E', f]] },
   html: { exts: ['html', 'htm'], kind: 'preview' },
   c: { exts: ['c'], kind: 'compiled', cmd: (f) => ['gcc', [f, '-o', BIN_NAME], BIN_NAME] },
   cpp: { exts: ['cpp', 'cc', 'cxx'], kind: 'compiled', cmd: (f) => ['g++', [f, '-o', BIN_NAME], BIN_NAME] },
@@ -267,7 +271,7 @@ export async function checkSyntax({ path: entryPath, files }) {
     let args;
     if (language === 'python') {
       cmd = resolvePython();
-      args = ['-I', '-m', 'py_compile', relArg];
+      args = ['-B', '-s', '-E', '-m', 'py_compile', relArg];
     } else if (language === 'rust') {
       cmd = resolveRustc();
       args = ['--edition=2021', '--emit=metadata', '--crate-type=lib', '--crate-name', 'cs_check', relArg];

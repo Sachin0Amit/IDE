@@ -7,7 +7,8 @@ description = "CloudStudio IDE backend: CRDT collaboration hub, multi-agent engi
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["ws"] }
-tower-http = { version = "0.5", features = ["fs", "trace"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["fs", "trace", "compression-gzip", "compression-br"] }
 yrs = { version = "0.21", features = ["sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

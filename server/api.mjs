@@ -7,7 +7,7 @@
 //   valid signed session cookie (401 `{ok:false,error:"sign in required"}`).
 // - Origin/Host consistency is enforced on POSTs (isAllowedOrigin).
 // - /api/preview only serves .html/.htm files under a sandbox CSP.
-import { getRoom, roomCount } from './rooms.mjs';
+import { getRoom, roomCount, templateList } from './rooms.mjs';
 import { runCode, languageFor, checkSyntax } from './runner.mjs';
 import { runTerminalCommand } from './terminal.mjs';
 import { agentTurn } from './agent.mjs';
@@ -106,6 +106,10 @@ export async function handleApi(req, res, url) {
         uptimeMs: Math.floor(process.uptime() * 1000),
         rooms: roomCount(),
       });
+    }
+    if (route === 'GET /api/templates') {
+      // public read: id/label/description/file list only (no file contents)
+      return json(res, 200, { templates: templateList() });
     }
     if (route === 'GET /api/room') {
       const room = getRoom(url.searchParams.get('room'));

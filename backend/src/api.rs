@@ -11,7 +11,7 @@
 
 use crate::agents::{self, SpawnOpts};
 use crate::auth::cookie_from_headers;
-use crate::room::Room;
+use crate::room::{template_list, Room};
 use crate::runner::{check_syntax, language_for, run_code};
 use crate::state::AppState;
 use crate::terminal;
@@ -31,6 +31,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/api/health", get(health))
         .route("/api/room", get(api_room))
+        .route("/api/templates", get(api_templates))
         .route("/api/run", post(api_run))
         .route("/api/agent", post(api_agent))
         .route("/api/terminal", post(api_terminal))
@@ -183,6 +184,12 @@ pub fn origin_allowed(headers: &HeaderMap) -> bool {
 }
 
 // ---------- core ----------
+
+async fn api_templates() -> Response {
+    // public read: id/label/description/file list only (no file contents) —
+    // metadata parity with the Node backend's /api/templates
+    Json(json!({ "templates": template_list() })).into_response()
+}
 
 async fn health(State(app): State<Arc<AppState>>) -> Response {
     Json(json!({

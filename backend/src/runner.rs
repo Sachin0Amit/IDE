@@ -121,7 +121,10 @@ struct LangDef {
 
 const LANGS: &[LangDef] = &[
     LangDef { id: "javascript", exts: &["js", "mjs", "cjs"], kind: Kind::Interpreted, cmd: &["node"] },
-    LangDef { id: "python", exts: &["py"], kind: Kind::Interpreted, cmd: &["python3", "-I"] },
+    // -B/-s/-E (not -I): keeps the workspace dir on sys.path so multi-file
+    // projects can import siblings, still hermetic (no .pyc, no user-site,
+    // no PYTHON* env vars).
+    LangDef { id: "python", exts: &["py"], kind: Kind::Interpreted, cmd: &["python3", "-B", "-s", "-E"] },
     LangDef { id: "html", exts: &["html", "htm"], kind: Kind::Preview, cmd: &[] },
     LangDef { id: "c", exts: &["c"], kind: Kind::Compiled, cmd: &["gcc"] },
     LangDef { id: "cpp", exts: &["cpp", "cc", "cxx"], kind: Kind::Compiled, cmd: &["g++"] },
@@ -475,7 +478,7 @@ pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>) ->
         let _ = std::fs::write(&entry, content);
 
         let (program, args): (String, Vec<String>) = match language {
-            "python" => (python_bin(), vec!["-I".into(), "-m".into(), "py_compile".into(), entry.display().to_string()]),
+            "python" => (python_bin(), vec!["-B".into(), "-s".into(), "-E".into(), "-m".into(), "py_compile".into(), entry.display().to_string()]),
             "rust" => (rustc_bin(), vec!["--edition=2021".into(), "--emit=metadata".into(), "--crate-type=lib".into(), entry.display().to_string()]),
             _ => ("node".to_string(), vec!["--check".into(), entry.display().to_string()]),
         };

@@ -83,8 +83,25 @@ function getUser() {
 
 function getRoomName() {
   if (typeof window === 'undefined') return 'studio';
-  const p = new URLSearchParams(location.search).get('room');
-  return p ? p.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) : 'studio';
+  const p = new URLSearchParams(location.search);
+  const tpl = p.get('template');
+  const room = p.get('room');
+  // ?template=<id> without a room: pick a fresh room named `<id>-<token>` —
+  // the server seeds that room from the template on first access.
+  if (tpl && !room) {
+    const id = tpl.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 30);
+    if (id) {
+      const token = Math.random().toString(36).slice(2, 8);
+      const name = `${id}-${token}`.slice(0, 40);
+      p.set('room', name);
+      p.delete('template');
+      history.replaceState(null, '', `?${p.toString()}`);
+      return name;
+    }
+    p.delete('template');
+    history.replaceState(null, '', `?${p.toString()}`);
+  }
+  return room ? room.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) : 'studio';
 }
 
 function clampInt(val, min, max, fallback) {
@@ -132,6 +149,31 @@ export default function Studio() {
   const [roomName] = useState(() => getRoomName());
   const room = useRoom(roomName, user.name, user.color);
   const notif = useNotifications();
+
+  // project-template gallery (metadata from /api/templates — both backends)
+  const [templates, setTemplates] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/templates')
+      .then((r) => (r.ok ? r.json() : { templates: [] }))
+      .then((d) => { if (alive && Array.isArray(d.templates)) setTemplates(d.templates); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  // Start a fresh collaborative room seeded from a template: navigate to
+  // ?room=<template-id>-<token>. Full navigation on purpose — a fresh room
+  // is a fresh session (same as clicking a shared link).
+  const openTemplate = useCallback((id) => {
+    const clean = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 30);
+    if (!clean) return;
+    const token = Math.random().toString(36).slice(2, 8);
+    const name = `${clean}-${token}`.slice(0, 40);
+    const p = new URLSearchParams(location.search);
+    p.set('room', name);
+    p.delete('template');
+    location.href = `${location.pathname}?${p.toString()}`;
+  }, []);
 
   // Session check on load — a signed-in user keeps their identity and colour
   // across rooms and reloads; everyone else stays a guest.
@@ -1203,6 +1245,7 @@ export default function Studio() {
   const commands = useMemo(() => {
     const list = [
       { id: 'file.new', category: 'File', title: 'File: New File…', kbd: 'Ctrl+N', icon: <IconFiles width={13} height={13} />, action: () => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal({ prefix: '', n: Date.now() }); } },
+      { id: 'room.template', category: 'File', title: 'File: New Room from Template…', action: () => setPalette('templates') },
       { id: 'file.save', category: 'File', title: 'File: Save Checkpoint (Local History)', kbd: 'Ctrl+S', action: () => saveCheckpointNow() },
       { id: 'file.download', category: 'File', title: 'File: Download Active File', action: () => downloadFile(activePath) },
       { id: 'file.close', category: 'File', title: 'View: Close Editor', kbd: 'Alt+W', action: () => closeTab(activePath) },
@@ -1684,6 +1727,7 @@ export default function Studio() {
               peers={room.peers.filter((p) => p.clientId !== room.awarenessState?.clientID || p.ai)}
               demoActive={room.demoActive}
               onToggleDemo={handleToggleDemo}
+              onOpenTemplate={openTemplate}
             />
           ) : active ? (
             <>
@@ -1722,6 +1766,7 @@ export default function Studio() {
               peers={room.peers.filter((p) => p.clientId !== room.awarenessState?.clientID || p.ai)}
               demoActive={room.demoActive}
               onToggleDemo={handleToggleDemo}
+              onOpenTemplate={openTemplate}
             />
           ) : (
             <div className="editor-empty">Loading…</div>
@@ -1948,6 +1993,8 @@ export default function Studio() {
           onOpenFile={(p) => openFile(p, safeActiveGroup)}
           onClose={() => setPalette(null)}
           onJumpLine={jumpToLine}
+          templates={templates}
+          onOpenTemplate={openTemplate}
         />
       ) : null}
 

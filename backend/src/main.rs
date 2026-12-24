@@ -76,10 +76,22 @@ async fn main() {
     let serve_dir = tower_http::services::ServeDir::new(&out_dir)
         .append_index_html_on_directories(true);
 
+    // Static-asset fast path (two big wins for repeat visits):
+    // 1. gzip/brotli compression — the Next.js static export ships hundreds of
+    //    KB of JS/CSS; with Accept-Encoding the transfer drops ~70–80%.
+    //    Scoped to the static service only, so WebSocket upgrades and the
+    //    /api JSON routes are untouched.
+    // 2. `/_next/static/**` filenames are content-hashed by Next.js, so they
+    //    are immutable forever — `max-age=31536000, immutable` lets returning
+    //    clients skip revalidation entirely (also set by Node/next dev).
+    let static_stack = tower::ServiceBuilder::new()
+        .layer(tower_http::compression::CompressionLayer::new())
+        .service(serve_dir);
+
     let router = axum::Router::new()
         .merge(api::router())
         .route("/ws", axum::routing::get(hub::ws_route))
-        .fallback_service(serve_dir)
+        .fallback_service(static_stack)
         .layer(axum::extract::DefaultBodyLimit::max(1_000_000))
         .layer(axum::middleware::from_fn(origin_guard_mw))
         .layer(axum::middleware::from_fn_with_state(
@@ -87,6 +99,7 @@ async fn main() {
             rate_limit_mw,
         ))
         .layer(axum::middleware::from_fn(security_headers_mw))
+        .layer(axum::middleware::from_fn(static_cache_mw))
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), port))
@@ -162,6 +175,23 @@ async fn rate_limit_mw(
             .into_response();
     }
     next.run(req).await
+}
+
+/// Immutable caching for the hashed static export under `/_next/static/` —
+/// those names embed a build hash, so a returning client can use its cached
+/// copy for a year instead of revalidating on every visit. Only GET/HEAD
+/// responses for that prefix get the header.
+async fn static_cache_mw(req: Request, next: Next) -> Response {
+    let is_static_asset = req.method() == Method::GET
+        && req.uri().path().starts_with("/_next/static/");
+    let mut res = next.run(req).await;
+    if is_static_asset && res.status().is_success() {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    res
 }
 
 async fn shutdown_signal() {

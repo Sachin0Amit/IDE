@@ -1,12 +1,27 @@
 'use client';
 
-import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconTerminal, IconBell, IconUsers } from './Icons.jsx';
+import { useEffect, useState } from 'react';
+import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconTerminal, IconBell, IconUsers, IconLayers } from './Icons.jsx';
 import PeerAvatar from './PeerAvatar';
 
 // Welcome page (VS Code Start style) shown in the first editor group when
-// no regular file is open.
-export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, onSettings, roomName, files, onOpenFile, peers = [], demoActive, onToggleDemo }) {
+// no regular file is open. Includes the project-template gallery backed by
+// GET /api/templates (both backends serve it; the room itself is seeded
+// server-side from the template's files).
+export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, onSettings, roomName, files, onOpenFile, peers = [], demoActive, onToggleDemo, onOpenTemplate }) {
+  const [templates, setTemplates] = useState([]);
   const recent = (files || []).slice(0, 6);
+
+  // Template metadata only — file contents arrive with the room itself.
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/templates')
+      .then((r) => (r.ok ? r.json() : { templates: [] }))
+      .then((d) => { if (alive && Array.isArray(d.templates)) setTemplates(d.templates); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
   return (
     <div className="welcome">
       <div style={{ flex: '1 1 300px' }}>
@@ -21,6 +36,21 @@ export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, o
           <li className="welcome-link" onClick={onAgent}><IconSparkle width={14} height={14} /> Open the Agent panel <span className="kbd-note">Ctrl+Shift+A</span></li>
           <li className="welcome-link" onClick={onSettings}><IconGear width={14} height={14} /> Settings</li>
         </ul>
+        {templates.length ? (
+          <>
+            <h2 style={{ marginTop: 22 }}>Start from a template</h2>
+            <div className="tpl-grid">
+              {templates.map((t) => (
+                <button key={t.id} className="tpl-card" onClick={() => onOpenTemplate?.(t.id)} title={`${t.label} — ${t.files.length} files`}>
+                  <span className="tpl-card-title"><IconLayers width={13} height={13} /> {t.label}</span>
+                  <span className="tpl-card-desc">{t.description}</span>
+                  <span className="tpl-card-meta">{t.files.length} file{t.files.length === 1 ? '' : 's'} · new room</span>
+                </button>
+              ))}
+            </div>
+            <div className="tpl-note">Template rooms are fresh collaborative workspaces — everyone with the link edits together.</div>
+          </>
+        ) : null}
         {recent.length ? (
           <>
             <h2>Workspace files</h2>

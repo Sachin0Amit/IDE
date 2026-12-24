@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{oneshot, Notify};
@@ -91,6 +91,56 @@ pub struct Room {
     ai_gen: AtomicU64,
     last_touch: AtomicU64,
     pub workspace: PathBuf,
+}
+
+/// Project templates, shared with the Node backend: both servers read the
+/// exact same server/templates.json (this one embedded at compile time), so
+/// the template gallery can never drift between backends.
+fn templates() -> &'static Value {
+    static TEMPLATES: OnceLock<Value> = OnceLock::new();
+    TEMPLATES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../server/templates.json")).unwrap_or(Value::Null)
+    })
+}
+
+/// Same rule as server/rooms.mjs: a room named exactly a template id, or
+/// `<template id>-<token>` (token: 4+ chars of [A-Za-z0-9_]), seeds from
+/// that template instead of the demo files.
+fn template_for(name: &str) -> Option<(&'static str, &'static Value)> {
+    let tpl = templates().as_object()?;
+    for (id, def) in tpl {
+        if name == id {
+            return Some((id.as_str(), def));
+        }
+        if let Some(rest) = name.strip_prefix(&format!("{}-", id)) {
+            if rest.len() >= 4 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Some((id.as_str(), def));
+            }
+        }
+    }
+    None
+}
+
+/// Template list for GET /api/templates (metadata only — no file contents).
+pub fn template_list() -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(tpl) = templates().as_object() {
+        for (id, def) in tpl {
+            let mut files: Vec<String> = def
+                .get("files")
+                .and_then(|f| f.as_object())
+                .map(|f| f.keys().cloned().collect())
+                .unwrap_or_default();
+            files.sort();
+            out.push(json!({
+                "id": id,
+                "label": def.get("label").and_then(|v| v.as_str()).unwrap_or(id.as_str()),
+                "description": def.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                "files": files,
+            }));
+        }
+    }
+    out
 }
 
 const DEMO_FILES: &[(&str, &str)] = &[
@@ -280,14 +330,35 @@ impl Room {
         if !existing.is_empty() {
             return;
         }
-        self.mutate_local("system", |txn| {
-            let map = txn.get_or_insert_map("files");
-            for (path, content) in DEMO_FILES {
-                map.insert(txn, *path, 1);
-                txn.get_or_insert_text(format!("file:{}", path)).insert(txn, 0, content);
-            }
-        });
-        self.append_log(json!({ "type": "system", "text": "workspace seeded" }));
+        let tpl = template_for(&self.name);
+        let seeded_from = if let Some((id, def)) = tpl {
+            self.mutate_local("system", |txn| {
+                let map = txn.get_or_insert_map("files");
+                if let Some(files) = def.get("files").and_then(|f| f.as_object()) {
+                    for (path, content) in files {
+                        let content = content.as_str().unwrap_or("");
+                        map.insert(txn, path.as_str(), 1);
+                        txn.get_or_insert_text(format!("file:{}", path))
+                            .insert(txn, 0, content);
+                    }
+                }
+            });
+            Some(id)
+        } else {
+            self.mutate_local("system", |txn| {
+                let map = txn.get_or_insert_map("files");
+                for (path, content) in DEMO_FILES {
+                    map.insert(txn, *path, 1);
+                    txn.get_or_insert_text(format!("file:{}", path)).insert(txn, 0, *content);
+                }
+            });
+            None
+        };
+        let text = match seeded_from {
+            Some(id) => format!("workspace seeded from template \"{}\"", id),
+            None => "workspace seeded".to_string(),
+        };
+        self.append_log(json!({ "type": "system", "text": text }));
     }
 
     // ---------- files ----------

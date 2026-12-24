@@ -85,7 +85,8 @@ Once connected, the agent panel shows **Local bridge connected**, and an agent c
 | **Tabs** | Multiple tabs, dirty indicators, **drag-to-reorder**, middle-click close, close-others/all, per-group tab strips |
 | **Editor groups** | **Split editor** (Ctrl+\\) side-by-side, "Open to the side", independent tab sets per group |
 | **Breadcrumbs** | Room › path segments › enclosing symbol chain (functions/classes), click to jump |
-| **Command palette** | Ctrl+Shift+P commands (50+), Ctrl+P quick open with fuzzy search and `file:42` line jump, Ctrl+Shift+O go-to-symbol, Ctrl+G go-to-line, `=` color theme picker |
+| **Command palette** | Ctrl+Shift+P commands (50+), Ctrl+P quick open with fuzzy search and `file:42` line jump, Ctrl+Shift+O go-to-symbol, Ctrl+G go-to-line, `=` color theme picker, `+` create room from template |
+| **Templates** | Project gallery on the Welcome page (and `+` in the palette): five ready-made workspaces — starter playground, Python algorithms lab, single-file web dashboard, C systems toolkit, modern-JS toolkit — each opens a fresh collaborative room seeded with real, runnable code |
 | **Search** | Full-text search across every file with case / whole-word / regex toggles, live highlighting, replace-all per file |
 | **Source control** | Working changes vs the last checkpoint with +/− stats and M/A/D status, commit box, history with **Compare** (live diff) and **Restore** (workspace-wide rollback) |
 | **Timeline** | IntelliJ-style local history — checkpoints, labels, one-click diff |
@@ -167,9 +168,13 @@ Press **join voice** in the status bar. Everyone in the call appears as a strip 
 
 Open the same room URL in several browsers (or share it with your team): editing is CRDT-based, every cursor and selection is visible, every change is attributed to its author, chat and the shared terminal are in sync, and the Live panel shows a running feed of who changed what.
 
+### Project templates
+
+The Welcome page's template gallery (and `+` in the command palette, or a direct `?template=python-lab` URL) opens a **fresh room** seeded from `server/templates.json` — shared verbatim by both backends, so the Rust and Node servers can never disagree. Each template is a small, real, self-testing project: the Python algorithms lab (23 checks across `graph.py`/`dp.py`/`stats.py`), a single-file HTML dashboard with canvas charts, a C11 growable-array toolkit, a modern-JS module kit, and the starter playground. Metadata is served by `GET /api/templates`; rooms are seeded server-side on first access — creating one needs no write auth, only editing it does. Adding your own is one JSON entry with a files map.
+
 ### Running code
 
-The sandbox runner supports **JavaScript/Node, Python, C, C++, Perl and Rust** out of the box (plus HTML preview). Java needs a JDK on the server. Press the Run button (F5), the play icon in the Run view, or ask an agent to `run_file`. Each run is an isolated subprocess with a 10s timeout per stage and capped output.
+The sandbox runner supports **JavaScript/Node, Python, C, C++, Perl and Rust** out of the box (plus HTML preview). Java needs a JDK on the server. Press the Run button (F5), the play icon in the Run view, or ask an agent to `run_file`. Each run is an isolated subprocess with a 10s timeout per stage and capped output. Python multi-file imports (`from graph import Graph`) work because the runner invokes `python3 -B -s -E` with the workspace as the current directory — hermetic (no `.pyc`, no user-site, no `PYTHON*` env) but with sibling modules importable.
 
 ## Run it
 

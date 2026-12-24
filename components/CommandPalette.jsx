@@ -12,12 +12,13 @@ import {
 //   @  symbols   (Ctrl+Shift+O)
 //   :  line      (Ctrl+G)
 //   =  themes    color theme picker
+//   +  templates create a fresh room from a project template
 // Prefixes typed live in the input switch modes.
 export default function CommandPalette({
   initialMode, commands, files, symbols, activeFile, currentTheme, onSetTheme,
-  onOpenFile, onClose, onJumpLine,
+  onOpenFile, onClose, onJumpLine, templates = [], onOpenTemplate,
 }) {
-  const prefixFor = { commands: '>', files: '', symbols: '@', lines: ':', themes: '=' };
+  const prefixFor = { commands: '>', files: '', symbols: '@', lines: ':', themes: '=', templates: '+' };
   const [query, setQuery] = useState(prefixFor[initialMode] ?? '');
   const [index, setIndex] = useState(0);
   const inputRef = useRef(null);
@@ -32,6 +33,7 @@ export default function CommandPalette({
   else if (q.startsWith('@')) { mode = 'symbols'; q = q.slice(1); }
   else if (q.startsWith(':')) { mode = 'lines'; q = q.slice(1); }
   else if (q.startsWith('=')) { mode = 'themes'; q = q.slice(1); }
+  else if (q.startsWith('+')) { mode = 'templates'; q = q.slice(1); }
 
   let filePart = '';
   let linePart = '';
@@ -90,6 +92,19 @@ export default function CommandPalette({
         action: () => onSetTheme?.(t.id),
       }));
     }
+    if (mode === 'templates') {
+      const needle = q.trim().toLowerCase();
+      const list = needle
+        ? templates.filter((t) => t.label.toLowerCase().includes(needle) || t.id.includes(needle))
+        : templates;
+      return list.map((t) => ({
+        key: t.id,
+        icon: <IconFile width={13} height={13} />,
+        title: `New room: ${t.label}`,
+        hint: `${t.files.length} file${t.files.length === 1 ? '' : 's'}`,
+        action: () => onOpenTemplate?.(t.id),
+      }));
+    }
     // files
     const needle = q.trim().toLowerCase();
     const list = needle
@@ -104,7 +119,7 @@ export default function CommandPalette({
         else onOpenFile(f);
       },
     }));
-  }, [mode, q, linePart, commands, files, symbols, activeFile, currentTheme, onSetTheme, onOpenFile, onJumpLine]);
+  }, [mode, q, linePart, commands, files, symbols, activeFile, currentTheme, onSetTheme, onOpenFile, onJumpLine, templates, onOpenTemplate]);
 
   useEffect(() => { setIndex(0); }, [query, mode]);
 
