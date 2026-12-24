@@ -1,12 +1,19 @@
 // HTTP API for the studio. Everything runs in the custom server process so it
 // shares room state with the WebSocket hub.
+//
+// Security model (mirrors the Rust server):
+// - Reads (GET) stay public so guests can browse a room read-only.
+// - Every state-changing POST other than login/register/logout requires a
+//   valid signed session cookie (401 `{ok:false,error:"sign in required"}`).
+// - Origin/Host consistency is enforced on POSTs (isAllowedOrigin).
+// - /api/preview only serves .html/.htm files under a sandbox CSP.
 import { getRoom, roomCount } from './rooms.mjs';
 import { runCode, languageFor, checkSyntax } from './runner.mjs';
 import { runTerminalCommand } from './terminal.mjs';
 import { agentTurn } from './agent.mjs';
 import { startDemo, stopDemo } from './demo.mjs';
 import {
-  register, login, createSession, userForToken, destroySession,
+  register, login, sessionCookie, clearCookie, userForCookie, revokeCookie,
   cookieFromReq, SESSION_COOKIE,
 } from './auth.mjs';
 import { publicConfig, setProvider, setActive, testProvider, chatCompletion, PROVIDERS } from './ai-hub.mjs';
@@ -21,23 +28,75 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function isAllowedOrigin(req) {
+export function isAllowedOrigin(req) {
+  const hostHeader = req.headers?.host;
+  if (typeof hostHeader !== 'string') return false;
+  const host = hostHeader.trim().toLowerCase();
+  if (!host || /[\s\x00-\x1f]/.test(host)) return false;
   const origin = req.headers?.origin;
-  if (!origin) return true;
-  const host = req.headers?.host;
-  if (!host) return false;
-  try {
-    return new URL(origin).host.toLowerCase() === String(host).toLowerCase();
-  } catch {
-    return false;
+  if (origin !== undefined) {
+    if (typeof origin !== 'string') return false;
+    const o = origin.trim();
+    if (!o || o.toLowerCase() === 'null') return false;
+    const allowed = String(process.env.CS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((x) => x.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+    const trimmed = o.replace(/\/+$/, '');
+    if (allowed.some((a) => a.toLowerCase() === trimmed.toLowerCase())) return true;
+    try {
+      const u = new URL(o);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      if (u.username || u.password) return false;
+      if (u.host.toLowerCase() !== host) return false;
+    } catch {
+      return false;
+    }
   }
+  const site = req.headers?.['sec-fetch-site'];
+  if (typeof site === 'string') {
+    const s = site.trim().toLowerCase();
+    if (s && s !== 'same-origin' && s !== 'none') return false;
+  }
+  return true;
 }
+
+function currentUser(req) {
+  return userForCookie(cookieFromReq(req, SESSION_COOKIE));
+}
+
+function clientIp(req) {
+  const addr = req.socket?.remoteAddress || '';
+  return String(addr).replace(/^::ffff:/, '');
+}
+
+function requireAuth(req, res) {
+  const user = currentUser(req);
+  if (!user) {
+    try { req.resume(); } catch { /* ignore */ }
+    json(res, 401, { ok: false, error: 'sign in required' });
+    return null;
+  }
+  return user;
+}
+
+const PUBLIC_POSTS = new Set([
+  'POST /api/auth/login',
+  'POST /api/auth/register',
+  'POST /api/auth/logout',
+]);
 
 export async function handleApi(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
   try {
     if (req.method === 'POST' && !isAllowedOrigin(req)) {
       return json(res, 403, { error: 'forbidden origin' });
+    }
+    setApiSecurityHeaders(res);
+    let actor = null;
+    if (req.method === 'POST' && !PUBLIC_POSTS.has(route)) {
+      actor = requireAuth(req, res);
+      if (!actor) return;
     }
     if (route === 'GET /api/health') {
       return json(res, 200, {
@@ -67,9 +126,9 @@ export async function handleApi(req, res, url) {
       if (!language || language === 'html') {
         return json(res, 400, { error: 'only javascript/python/c/c++/perl/rust files can run' });
       }
-      const actor = String(body.name || 'user').trim().slice(0, 24) || 'user';
+      const execActor = actor.username || 'user';
       const r = await runCode({ language, path: p, files: room.filesSnapshot() });
-      broadcastExec(room, p, r, actor);
+      broadcastExec(room, p, r, execActor);
       return json(res, 200, r);
     }
     if (route === 'POST /api/agent') {
@@ -91,10 +150,10 @@ export async function handleApi(req, res, url) {
       const body = await readBody(req);
       const room = getRoom(body.room);
       const cmd = String(body.cmd || '');
-      const actor = String(body.name || 'user').trim().slice(0, 24) || 'user';
+      const termActor = actor.username || 'user';
       const r = await runTerminalCommand(room, cmd);
       if (cmd.trim()) {
-        r.entry = room.recordTerminal(actor, cmd.trim(), r.output || '', !!r.clear);
+        r.entry = room.recordTerminal(termActor, cmd.trim(), r.output || '', !!r.clear);
       }
       return json(res, 200, r);
     }
@@ -144,6 +203,9 @@ export async function handleApi(req, res, url) {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': 'sandbox allow-scripts',
         'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
       };
       if (!/\.html?$/i.test(p)) {
         res.writeHead(400, headers);
@@ -153,33 +215,29 @@ export async function handleApi(req, res, url) {
       res.writeHead(exists ? 200 : 404, headers);
       return res.end(exists ? room.fileText(p) : '<h1>no preview</h1>');
     }
-    // ---------- auth ----------
-    const sendSession = (res, username, user) => {
-      const token = createSession(username);
-      res.setHeader('Set-Cookie',
-        `${SESSION_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 14}`);
-      return json(res, 200, { ok: true, user });
-    };
 
+    // ---------- auth ----------
     if (route === 'GET /api/auth/me') {
-      const user = userForToken(cookieFromReq(req, SESSION_COOKIE));
+      const user = currentUser(req);
       return json(res, 200, { user });
     }
     if (route === 'POST /api/auth/register') {
       const body = await readBody(req);
       const r = await register(body.username, body.password);
       if (r.error) return json(res, 200, { ok: false, error: r.error });
-      return sendSession(res, r.user.username, r.user);
+      res.setHeader('Set-Cookie', sessionCookie(r.user.username));
+      return json(res, 200, { ok: true, user: r.user });
     }
     if (route === 'POST /api/auth/login') {
       const body = await readBody(req);
-      const r = await login(body.username, body.password);
+      const r = await login(body.username, body.password, clientIp(req));
       if (r.error) return json(res, 200, { ok: false, error: r.error });
-      return sendSession(res, r.user.username, r.user);
+      res.setHeader('Set-Cookie', sessionCookie(r.user.username));
+      return json(res, 200, { ok: true, user: r.user });
     }
     if (route === 'POST /api/auth/logout') {
-      destroySession(cookieFromReq(req, SESSION_COOKIE));
-      res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`);
+      revokeCookie(cookieFromReq(req, SESSION_COOKIE));
+      res.setHeader('Set-Cookie', clearCookie());
       return json(res, 200, { ok: true });
     }
 
@@ -227,14 +285,18 @@ export async function handleApi(req, res, url) {
       const room = getRoom(body.room);
       const task = String(body.task || '').trim();
       if (!task) return json(res, 400, { error: 'task required' });
-      const agent = spawnAgent(room, {
-        task: task.slice(0, 4000),
-        provider: body.provider, model: body.model,
-        name: body.name, color: body.color,
-        mode: body.mode === 'ask' ? 'ask' : 'agent',
-        speed: body.speed,
-      });
-      return json(res, 200, { ok: true, agent: { id: agent.id, name: agent.name, color: agent.color } });
+      try {
+        const agent = spawnAgent(room, {
+          task: task.slice(0, 4000),
+          provider: body.provider, model: body.model,
+          name: body.name, color: body.color,
+          mode: body.mode === 'ask' ? 'ask' : 'agent',
+          speed: body.speed,
+        });
+        return json(res, 200, { ok: true, agent: { id: agent.id, name: agent.name, color: agent.color } });
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
     }
     if (route === 'POST /api/ai/agents/stop') {
       const body = await readBody(req);
@@ -283,6 +345,14 @@ export async function handleApi(req, res, url) {
     console.error('api error:', route, e?.message || e);
     return json(res, 500, { error: 'internal server error' });
   }
+}
+
+function setApiSecurityHeaders(res) {
+  if (res.headersSent) return;
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
 }
 
 function broadcastExec(room, p, r, actor) {

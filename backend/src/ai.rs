@@ -123,22 +123,189 @@ pub struct AiHub {
     save_lock: Mutex<()>,
 }
 
+/// True when private/loopback provider endpoints are explicitly allowed
+/// (local Ollama / LM Studio / vLLM). Cloud metadata endpoints stay blocked
+/// regardless.
+fn allow_private_providers() -> bool {
+    std::env::var("CS_ALLOW_PRIVATE_PROVIDERS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn ipv4_in(ip: std::net::Ipv4Addr, base: [u8; 4], bits: u32) -> bool {
+    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+    (u32::from(ip) & mask) == (u32::from(std::net::Ipv4Addr::from(base)) & mask)
+}
+
+enum IpClass {
+    Public,
+    Private,
+    Blocked,
+}
+
+fn classify_ip(ip: std::net::IpAddr) -> IpClass {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match ip {
+        IpAddr::V4(v4) => {
+            let blocked = v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || ipv4_in(v4, [0, 0, 0, 0], 8)
+                || ipv4_in(v4, [169, 254, 0, 0], 16) // link-local / cloud metadata
+                || ipv4_in(v4, [100, 64, 0, 0], 10) // CGNAT
+                || ipv4_in(v4, [192, 0, 0, 0], 24)
+                || ipv4_in(v4, [192, 0, 2, 0], 24)
+                || ipv4_in(v4, [198, 51, 100, 0], 24)
+                || ipv4_in(v4, [203, 0, 113, 0], 24)
+                || ipv4_in(v4, [198, 18, 0, 0], 15)
+                || ipv4_in(v4, [224, 0, 0, 0], 4)
+                || ipv4_in(v4, [240, 0, 0, 0], 4);
+            if blocked {
+                IpClass::Blocked
+            } else if v4.is_loopback() || v4.is_private() {
+                IpClass::Private
+            } else {
+                IpClass::Public
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            let aws_imds_v6 = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || v6 == aws_imds_v6
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+            {
+                IpClass::Blocked
+            } else if v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00 {
+                IpClass::Private
+            } else {
+                IpClass::Public
+            }
+        }
+    }
+}
+
+fn hostname_always_blocked(host: &str) -> bool {
+    matches!(
+        host,
+        "metadata.google.internal"
+            | "metadata"
+            | "instance-data"
+            | "metadata.azure.internal"
+            | "metadata.aws.internal"
+    )
+}
+
+fn hostname_is_local(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".corp")
+        || host.ends_with(".intranet")
+        || host.ends_with(".private")
+        || !host.contains('.')
+}
+
+fn validate_host(host: &str) -> Result<(), String> {
+    let allow_private = allow_private_providers();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match classify_ip(ip) {
+            IpClass::Blocked => Err("baseUrl host is not allowed (private/metadata addresses are blocked)".into()),
+            IpClass::Private if !allow_private => Err(
+                "baseUrl host is a private/local address (set CS_ALLOW_PRIVATE_PROVIDERS=1 to allow local providers)".into(),
+            ),
+            _ => Ok(()),
+        };
+    }
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("invalid baseUrl host".into());
+    }
+    if hostname_always_blocked(&h) {
+        return Err("baseUrl host is not allowed".into());
+    }
+    if hostname_is_local(&h) && !allow_private {
+        return Err(
+            "baseUrl host is a private/local hostname (set CS_ALLOW_PRIVATE_PROVIDERS=1 to allow local providers)".into(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_base_url(raw: &str) -> Result<(), String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(());
     }
-    let lower = s.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else {
-        return Err("baseUrl must start with http:// or https://".into());
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("invalid baseUrl".into());
+    }
+    let url = reqwest::Url::parse(s).map_err(|_| "invalid baseUrl".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("baseUrl must start with http:// or https://".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("baseUrl must not include credentials".into());
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "baseUrl requires a host".to_string())?;
+    validate_host(host)
+}
+
+/// Validate a URL and check every address its hostname resolves to (guards
+/// against DNS names that point at loopback/private/metadata ranges).
+async fn check_base_url_resolution(raw: &str) -> Result<(), String> {
+    let s = raw.trim();
+    validate_base_url(s)?;
+    if s.is_empty() {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(s).map_err(|_| "invalid baseUrl".to_string())?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "baseUrl requires a host".to_string())?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((bare, port)),
+    )
+    .await
+    .map_err(|_| "baseUrl host resolution timed out".to_string())?
+    .map_err(|e| format!("baseUrl host could not be resolved: {}", e))?;
+    let allow_private = allow_private_providers();
+    let mut count = 0usize;
+    for addr in addrs {
+        count += 1;
+        match classify_ip(addr.ip()) {
+            IpClass::Blocked => return Err("baseUrl resolves to a blocked address".into()),
+            IpClass::Private if !allow_private => {
+                return Err(
+                    "baseUrl resolves to a private/local address (set CS_ALLOW_PRIVATE_PROVIDERS=1 to allow local providers)".into(),
+                )
+            }
+            _ => {}
+        }
+    }
+    if count == 0 {
+        return Err("baseUrl host could not be resolved".into());
     }
     Ok(())
 }
@@ -155,11 +322,17 @@ impl AiHub {
         if config.get("active").is_none() {
             config["active"] = json!({ "provider": "zai", "model": "glm-4.6" });
         }
+        // Redirects are disabled so a provider endpoint cannot bounce a
+        // request (with its API key) to an internal address.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         AiHub {
             config: RwLock::new(config),
             config_path,
             project_root,
-            http: reqwest::Client::new(),
+            http,
             save_lock: Mutex::new(()),
         }
     }
@@ -457,12 +630,20 @@ impl AiHub {
                 if api_key.is_empty() {
                     return Err("Anthropic API key not configured".into());
                 }
+                if base_url.trim().is_empty() {
+                    return Err("provider base URL not configured".into());
+                }
+                check_base_url_resolution(&base_url).await?;
                 anthropic_chat(&self.http, &base_url, &api_key, &model, &messages, temperature, max_tokens, timeout_ms).await
             }
             "google" => {
                 if api_key.is_empty() {
                     return Err("Gemini API key not configured".into());
                 }
+                if base_url.trim().is_empty() {
+                    return Err("provider base URL not configured".into());
+                }
+                check_base_url_resolution(&base_url).await?;
                 google_chat(&self.http, &base_url, &api_key, &model, &messages, temperature, max_tokens, timeout_ms).await
             }
             "zai" => {
@@ -475,6 +656,7 @@ impl AiHub {
                             .filter(|b| !b.is_empty())
                             .unwrap_or_else(|| "https://api.z.ai/api/paas/v4".into())
                     };
+                    check_base_url_resolution(&base).await?;
                     openai_chat(
                         &self.http, &base, &api_key, &model, &messages,
                         temperature, max_tokens, timeout_ms,
@@ -485,6 +667,10 @@ impl AiHub {
                 }
             }
             _ => {
+                if base_url.trim().is_empty() {
+                    return Err("provider base URL not configured".into());
+                }
+                check_base_url_resolution(&base_url).await?;
                 openai_chat(
                     &self.http, &base_url, &api_key, &model, &messages,
                     temperature, max_tokens, timeout_ms,
@@ -508,7 +694,6 @@ impl AiHub {
             .kill_on_drop(true);
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
         #[cfg(windows)]
@@ -1015,5 +1200,42 @@ mod tests {
     fn zai_env_var_is_exact() {
         assert_eq!(provider_def("zai").unwrap().env_var, "ZAI_API_KEY");
         assert_eq!(provider_def("ollama").unwrap().env_var, "");
+    }
+
+    #[test]
+    fn base_url_blocks_private_loopback_and_metadata() {
+        // Ensure the opt-in is not active for this test process.
+        if std::env::var("CS_ALLOW_PRIVATE_PROVIDERS").is_ok() {
+            return;
+        }
+        for bad in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://[::ffff:127.0.0.1]:80/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://10.0.0.5/v1",
+            "http://192.168.1.20/v1",
+            "http://172.16.0.9/v1",
+            "http://100.64.0.1/v1",
+            "http://metadata.google.internal/computeMetadata/v1",
+            "http://2130706433/v1",
+            "http://[fd00:ec2::254]/latest",
+            "http://user:pass@api.openai.com/v1",
+            "ftp://api.openai.com/v1",
+            "https://api.openai.com/v1 chat",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "expected blocked: {}", bad);
+        }
+        for good in [
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com",
+            "https://openrouter.ai/api/v1",
+            "",
+        ] {
+            assert!(validate_base_url(good).is_ok(), "expected allowed: {}", good);
+        }
     }
 }

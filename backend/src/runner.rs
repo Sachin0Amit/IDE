@@ -188,7 +188,6 @@ pub(crate) async fn spawn_capture_with_env(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     #[cfg(windows)]

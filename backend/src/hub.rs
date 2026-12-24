@@ -2,13 +2,24 @@
 // signalling + bridge RPC, all over one socket per client (binary frames
 // prefixed 0/1/2/3, JSON text frames for control messages) — a byte-level
 // port of the Node `ws.mjs`.
+//
+// Access control:
+// - Reads/presence (awareness, sync vectors, register) are open to guests.
+// - Yjs updates, chat, voice and other state-changing frames require a
+//   valid signed session cookie; unauthenticated sockets are read-only.
+// - Bridge sockets must present BRIDGE_TOKEN (Authorization: Bearer or
+//   `?token=`) unless CS_ALLOW_OPEN_BRIDGE=1 is set explicitly, and are
+//   restricted to bridge-result replies only.
+// - Origin/Host consistency is enforced on the upgrade request.
 
+use crate::api::origin_allowed;
+use crate::auth::cookie_from_headers;
 use crate::room::{ConnInfo, OutMsg, PREFIX_AWARENESS, PREFIX_SYNC_VECTOR, PREFIX_Y, Room};
 use crate::state::AppState;
 use crate::util::truncate_chars;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -19,12 +30,26 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 
+fn bridge_token(headers: &HeaderMap, q: &HashMap<String, String>) -> String {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = auth.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            return trimmed[7..].trim().to_string();
+        }
+    }
+    q.get("token").cloned().unwrap_or_default()
+}
+
 pub async fn ws_route(
     State(app): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if !origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
+    }
     let is_bridge = q.get("bridge").map(|v| v == "1").unwrap_or(false);
     if is_bridge {
         let allow_open = std::env::var("CS_ALLOW_OPEN_BRIDGE")
@@ -32,7 +57,7 @@ pub async fn ws_route(
             .unwrap_or(false);
         match std::env::var("BRIDGE_TOKEN").ok().filter(|s| !s.is_empty()) {
             Some(expected) => {
-                let got = q.get("token").map(|s| s.as_str()).unwrap_or("");
+                let got = bridge_token(&headers, &q);
                 if !crate::util::constant_time_eq(got.as_bytes(), expected.as_bytes()) {
                     return (StatusCode::FORBIDDEN, "invalid bridge token").into_response();
                 }
@@ -57,6 +82,8 @@ pub async fn ws_route(
         Ok(r) => r,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
+    let cookie = cookie_from_headers(&headers, crate::auth::SESSION_COOKIE);
+    let authenticated = app.auth.user_for_cookie(cookie.as_deref()).is_some();
     let raw_name = q.get("name").cloned().unwrap_or_else(|| "Guest".into());
     let trimmed_name = raw_name.trim();
     let name = if trimmed_name.is_empty() {
@@ -74,7 +101,8 @@ pub async fn ws_route(
         .max_frame_size(1_000_000)
         .on_upgrade(move |socket| async move {
             let _guard = slot_guard;
-            run_socket(app.clone(), socket, room, name, color, is_bridge).await;
+            let can_write = authenticated || is_bridge;
+            run_socket(app.clone(), socket, room, name, color, is_bridge, can_write).await;
         })
 }
 
@@ -88,6 +116,7 @@ async fn send_ws(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_socket(
     app: Arc<AppState>,
     socket: WebSocket,
@@ -95,6 +124,7 @@ async fn run_socket(
     name: String,
     color: String,
     is_bridge: bool,
+    can_write: bool,
 ) {
     let (tx, mut rx) = mpsc::channel::<OutMsg>(256);
     let disconnect = Arc::new(Notify::new());
@@ -134,8 +164,10 @@ async fn run_socket(
             frame = ws_rx.next() => {
                 match frame {
                     None => break,
-                    Some(Ok(Message::Text(text))) => { if handle_text(&room, conn_id, &text, is_bridge) { break } }
-                    Some(Ok(Message::Binary(bytes))) => handle_binary(&room, conn_id, &bytes),
+                    Some(Ok(Message::Text(text))) => {
+                        if handle_text(&room, conn_id, &text, is_bridge, can_write) { break }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => handle_binary(&room, conn_id, &bytes, is_bridge, can_write),
                     Some(Ok(Message::Pong(_))) => { last_pong = Instant::now(); }
                     Some(Ok(Message::Close(_))) => break,
                     Some(Ok(_)) => {}
@@ -164,13 +196,17 @@ async fn run_socket(
     tracing::info!(room = %room.name, conn = conn_id, "socket closed");
 }
 
-fn handle_binary(room: &Arc<Room>, conn_id: u64, bytes: &[u8]) {
-    if bytes.is_empty() {
+fn handle_binary(room: &Arc<Room>, conn_id: u64, bytes: &[u8], is_bridge: bool, can_write: bool) {
+    if bytes.is_empty() || is_bridge {
         return;
     }
     let payload = &bytes[1..];
     match bytes[0] {
         PREFIX_Y => {
+            // Yjs updates mutate the shared document: never allow guests.
+            if !can_write {
+                return;
+            }
             let name = room
                 .conn_meta(conn_id)
                 .map(|(n, _)| n)
@@ -188,27 +224,30 @@ fn handle_binary(room: &Arc<Room>, conn_id: u64, bytes: &[u8]) {
 }
 
 /// Returns true when the socket should be closed by the caller.
-fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool) -> bool {
+fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool, can_write: bool) -> bool {
     let msg: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => return false,
     };
     let t = msg.get("t").and_then(|v| v.as_str()).unwrap_or("");
 
-    if is_bridge && t == "bridge-result" {
-        if !room.is_active_bridge(conn_id) {
-            return false;
+    if is_bridge {
+        if t == "bridge-result" {
+            if !room.is_active_bridge(conn_id) {
+                return false;
+            }
+            let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(reply) = room.take_bridge_pending(id) {
+                // Node parity: ok defaults to true unless explicitly false
+                let ok = !matches!(msg.get("ok"), Some(Value::Bool(false)));
+                let _ = reply.send(json!({
+                    "ok": ok,
+                    "output": msg.get("output").and_then(|o| o.as_str()).unwrap_or(""),
+                    "error": msg.get("error").cloned().unwrap_or(Value::Null),
+                }));
+            }
         }
-        let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(reply) = room.take_bridge_pending(id) {
-            // Node parity: ok defaults to true unless explicitly false
-            let ok = !matches!(msg.get("ok"), Some(Value::Bool(false)));
-            let _ = reply.send(json!({
-                "ok": ok,
-                "output": msg.get("output").and_then(|o| o.as_str()).unwrap_or(""),
-                "error": msg.get("error").cloned().unwrap_or(Value::Null),
-            }));
-        }
+        // Bridge sockets are RPC-only; never let them drive chat/voice/CRDT.
         return false;
     }
 
@@ -221,6 +260,9 @@ fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool) -> b
             }
         }
         "chat" => {
+            if !can_write {
+                return false;
+            }
             let text = truncate_chars(
                 msg.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                 4000,
@@ -235,6 +277,9 @@ fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool) -> b
             }
         }
         "voice" => {
+            if !can_write {
+                return false;
+            }
             let from = match room.conn_client_id(conn_id) {
                 Some(f) => f,
                 None => return false,

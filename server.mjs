@@ -6,7 +6,8 @@ import { attachWs } from './server/ws.mjs';
 import { handleApi } from './server/api.mjs';
 
 const dev = process.env.NODE_ENV !== 'production';
-const bind = process.env.CS_BIND || '0.0.0.0';
+// Loopback only by default; set CS_BIND=0.0.0.0 explicitly for LAN access.
+const bind = process.env.CS_BIND || '127.0.0.1';
 const port = Number(process.env.PORT) || 3000;
 const app = next({ dev, hostname: bind, port });
 const handle = app.getRequestHandler();
@@ -28,6 +29,12 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url);
       return;
+    }
+    if (!res.headersSent) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
     }
     await handle(req, res);
   } catch (err) {

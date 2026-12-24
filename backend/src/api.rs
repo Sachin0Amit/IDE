@@ -1,20 +1,30 @@
 // HTTP API: wire-compatible port of the Node `api.mjs` — same routes,
 // same request/response shapes, same status codes.
+//
+// Security model (mirrors the Node server):
+// - Reads (GET) stay public so guests can browse a room read-only.
+// - Every state-changing POST other than login/register requires a valid
+//   signed session cookie (401 `{ok:false,error:"sign in required"}`).
+// - Origin/Host checks for state-changing requests live in the server
+//   middleware (`origin_allowed`, called from `main.rs` and `hub.rs`).
+// - `/api/preview` only serves `.html`/`.htm` files under a sandbox CSP.
 
 use crate::agents::{self, SpawnOpts};
 use crate::auth::cookie_from_headers;
+use crate::room::Room;
 use crate::runner::{check_syntax, language_for, run_code};
 use crate::state::AppState;
 use crate::terminal;
 use crate::util::truncate_chars;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub fn router() -> axum::Router<Arc<AppState>> {
@@ -68,6 +78,110 @@ fn err_json(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
 }
 
+fn room_for(app: &Arc<AppState>, raw: &str) -> Result<Arc<Room>, Response> {
+    app.get_room(raw).map_err(|e| {
+        let status = if e.contains("too many") {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        (status, Json(json!({ "error": e }))).into_response()
+    })
+}
+
+macro_rules! room_or {
+    ($app:expr, $name:expr) => {
+        match room_for(&$app, $name) {
+            Ok(room) => room,
+            Err(resp) => return resp,
+        }
+    };
+}
+
+fn user_from_headers(app: &AppState, headers: &HeaderMap) -> Option<Value> {
+    let cookie = cookie_from_headers(headers, crate::auth::SESSION_COOKIE);
+    app.auth.user_for_cookie(cookie.as_deref())
+}
+
+fn require_auth(app: &AppState, headers: &HeaderMap) -> Result<Value, Response> {
+    match user_from_headers(app, headers) {
+        Some(user) => Ok(user),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "sign in required" })),
+        )
+            .into_response()),
+    }
+}
+
+fn username_of(user: &Value) -> String {
+    user.get("username")
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.is_empty())
+        .unwrap_or("user")
+        .to_string()
+}
+
+/// True when a request's `Host`, `Origin` and `Sec-Fetch-Site` headers are
+/// consistent for a state-changing request. Non-browser clients that omit
+/// `Origin` (curl, smoke tests) pass; browser cross-site requests and opaque
+/// (`Origin: null`) origins are rejected.
+pub fn origin_allowed(headers: &HeaderMap) -> bool {
+    let host = match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+        Some(h) => h.trim().to_ascii_lowercase(),
+        None => return false,
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some(origin_raw) = headers.get(header::ORIGIN) {
+        let origin = match origin_raw.to_str().ok() {
+            Some(o) => o.trim(),
+            None => return false,
+        };
+        if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        let origin_trimmed = origin.trim_end_matches('/');
+        if let Ok(list) = std::env::var("CS_ALLOWED_ORIGINS") {
+            for entry in list.split(',') {
+                let entry = entry.trim().trim_end_matches('/');
+                if !entry.is_empty() && entry.eq_ignore_ascii_case(origin_trimmed) {
+                    return true;
+                }
+            }
+        }
+        let url = match reqwest::Url::parse(origin) {
+            Ok(u) => u,
+            Err(_) => return false,
+        };
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return false;
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let origin_host = match url.host_str() {
+            Some(h) => h.to_ascii_lowercase(),
+            None => return false,
+        };
+        let origin_host = match url.port() {
+            Some(p) => format!("{}:{}", origin_host, p),
+            None => origin_host,
+        };
+        if origin_host != host {
+            return false;
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|h| h.to_str().ok()) {
+        let site = site.trim().to_ascii_lowercase();
+        if !site.is_empty() && site != "same-origin" && site != "none" {
+            return false;
+        }
+    }
+    true
+}
+
 // ---------- core ----------
 
 async fn health(State(app): State<Arc<AppState>>) -> Response {
@@ -85,7 +199,10 @@ async fn api_room(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     let files: Vec<Value> = room
         .file_paths()
         .into_iter()
@@ -106,9 +223,17 @@ async fn api_room(
     .into_response()
 }
 
-async fn api_run(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn api_run(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let user = match require_auth(&app, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let path = s(&b, "path");
     if !room.file_paths().contains(&path) {
         return err_json(StatusCode::BAD_REQUEST, "file not found");
@@ -123,19 +248,28 @@ async fn api_run(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
         }
     };
     let snapshot = room.files_snapshot();
-    let result = run_code(language, &path, &snapshot).await;
-    let actor = {
-        let name = s(&b, "name");
-        if name.is_empty() { "user".into() } else { name }
+    let _permit = match app.run_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "runner busy"),
     };
+    let result = run_code(language, &path, &snapshot).await;
+    drop(_permit);
+    let actor = username_of(&user);
     let exec = room.broadcast_exec(&actor, &path, &result);
     room.broadcast_json(&exec, None);
     Json(result).into_response()
 }
 
-async fn api_agent(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn api_agent(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let message = truncate_chars(&s(&b, "message"), 4000);
     if message.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "message required");
@@ -150,10 +284,7 @@ async fn api_agent(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     tokio::spawn(async move {
         if let Err(e) = agents::legacy_agent_turn(room_for_task.clone(), hub, message, mode).await {
             tracing::error!("agent error: {}", e);
-            let msg = room_for_task.agent_chat(
-                "AI Agent",
-                &format!("Agent error: {}", e),
-            );
+            let msg = room_for_task.agent_chat("AI Agent", &format!("Agent error: {}", e));
             room_for_task.broadcast_json(&msg, None);
             room_for_task.broadcast_json(&json!({ "t": "agent-done" }), None);
         }
@@ -161,15 +292,30 @@ async fn api_agent(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
 }
 
-async fn api_terminal(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn api_terminal(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let user = match require_auth(&app, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let cmd = s(&b, "cmd");
-    let actor = {
-        let n = s(&b, "name");
-        if n.trim().is_empty() { "user".to_string() } else { truncate_chars(n.trim(), 24) }
+    let actor = username_of(&user);
+    let first = cmd.trim().split_whitespace().next().unwrap_or("");
+    let _permit = if matches!(first, "run" | "python" | "node") {
+        match app.run_sem.clone().acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "runner busy"),
+        }
+    } else {
+        None
     };
     let mut result = terminal::run_terminal_command(&room, &cmd).await;
+    drop(_permit);
     if !cmd.trim().is_empty() {
         let output = result.get("output").and_then(|o| o.as_str()).unwrap_or("");
         let clear = result.get("clear").and_then(|c| c.as_bool()).unwrap_or(false);
@@ -181,36 +327,60 @@ async fn api_terminal(State(app): State<Arc<AppState>>, body: Bytes) -> Response
     Json(result).into_response()
 }
 
-async fn api_check(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn api_check(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let path = s(&b, "path");
     if !room.file_paths().contains(&path) {
         return err_json(StatusCode::NOT_FOUND, "file not found");
     }
     let snapshot = room.files_snapshot();
+    let _permit = match app.run_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "runner busy"),
+    };
     let result = check_syntax(&path, &snapshot).await;
+    drop(_permit);
     Json(result).into_response()
 }
 
-async fn api_check_all(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn api_check_all(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let files: Vec<String> = room
         .file_paths()
         .into_iter()
         .filter(|p| {
-            p.rsplit('.').next().map(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "js" | "mjs" | "cjs" | "py" | "rs"
-                )
-            })
-            .unwrap_or(false)
+            p.rsplit_once('.')
+                .map(|(_, ext)| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "js" | "mjs" | "cjs" | "py" | "rs"
+                    )
+                })
+                .unwrap_or(false)
         })
         .take(30)
         .collect();
     let snapshot = room.files_snapshot();
+    let _permit = match app.run_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "runner busy"),
+    };
     let mut problems = Vec::new();
     for p in &files {
         let r = check_syntax(p, &snapshot).await;
@@ -218,15 +388,25 @@ async fn api_check_all(State(app): State<Arc<AppState>>, body: Bytes) -> Respons
             problems.extend(list.iter().cloned());
         }
     }
+    drop(_permit);
     Json(json!({ "problems": problems, "checked": files.len() })).into_response()
 }
 
-async fn api_checkpoint(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn api_checkpoint(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
-    let label = {
-        let l = s(&b, "label");
-        if l.is_empty() { "checkpoint".into() } else { truncate_chars(&l, 60) }
+    let room = room_or!(app, &s(&b, "room"));
+    let raw_label = s(&b, "label");
+    let label = if raw_label.is_empty() {
+        "checkpoint".to_string()
+    } else {
+        truncate_chars(&raw_label, 60)
     };
     let e = room.save_checkpoint(&label);
     Json(json!({
@@ -241,7 +421,10 @@ async fn api_checkpoints(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     Json(json!({ "checkpoints": room.checkpoints() })).into_response()
 }
 
@@ -249,7 +432,10 @@ async fn api_replay(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     Json(json!({ "events": room.replay_events(), "count": room.log_len() })).into_response()
 }
 
@@ -257,49 +443,95 @@ async fn api_replay_state(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     let index = q
         .get("index")
         .and_then(|i| i.parse::<u64>().ok())
         .unwrap_or(0);
-    Json(json!({ "files": room.state_at_index(index) })).into_response()
+    let room_for_task = room.clone();
+    let files = match tokio::task::spawn_blocking(move || room_for_task.state_at_index(index)).await
+    {
+        Ok(f) => f,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "replay worker failed"),
+    };
+    Json(json!({ "files": files })).into_response()
+}
+
+fn preview_headers() -> [(HeaderName, HeaderValue); 5] {
+    [
+        (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox allow-scripts"),
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+    ]
 }
 
 async fn api_preview(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     let path = {
         let p = q.get("path").cloned().unwrap_or_default();
-        if p.is_empty() { "index.html".into() } else { p }
+        if p.is_empty() {
+            "index.html".to_string()
+        } else {
+            p
+        }
     };
-    let html = if room.file_paths().contains(&path) {
-        room.file_text(&path)
+    let lower = path.to_ascii_lowercase();
+    let (status, body) = if !(lower.ends_with(".html") || lower.ends_with(".htm")) {
+        (
+            StatusCode::BAD_REQUEST,
+            "<h1>only html files can be previewed</h1>".to_string(),
+        )
+    } else if !room.file_paths().contains(&path) {
+        (StatusCode::NOT_FOUND, "<h1>no preview</h1>".to_string())
     } else {
-        "<h1>no preview</h1>".to_string()
+        (StatusCode::OK, room.file_text(&path))
     };
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        html,
-    )
-        .into_response()
+    let mut res = (status, body).into_response();
+    for (name, value) in preview_headers() {
+        res.headers_mut().insert(name, value);
+    }
+    res
 }
 
 // ---------- auth ----------
 
-async fn auth_me(State(app): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Response {
-    let cookie = cookie_from_headers(&headers, crate::auth::SESSION_COOKIE);
-    let user = app.auth.user_for_cookie(cookie.as_deref());
+async fn auth_me(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let user = user_from_headers(&app, &headers);
     Json(json!({ "user": user })).into_response()
 }
 
-async fn auth_register(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn auth_register(
+    State(app): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
     let b = parse_body(&body);
     let username = s(&b, "username");
     let password = s(&b, "password");
     let app_for_task = app.clone();
-    let res = tokio::task::spawn_blocking(move || app_for_task.auth.register(&username, &password)).await;
+    // Bound concurrent scrypt work (each hash is memory-hard).
+    let permit = match app.scrypt_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "auth worker busy"),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        app_for_task.auth.register(&username, &password)
+    })
+    .await;
     match res {
         Ok(Ok(user)) => {
             let name = user["username"].as_str().unwrap_or("").to_string();
@@ -310,12 +542,27 @@ async fn auth_register(State(app): State<Arc<AppState>>, body: Bytes) -> Respons
     }
 }
 
-async fn auth_login(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn auth_login(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Response {
     let b = parse_body(&body);
     let username = s(&b, "username");
     let password = s(&b, "password");
+    let ip = addr.ip();
     let app_for_task = app.clone();
-    let res = tokio::task::spawn_blocking(move || app_for_task.auth.login(&username, &password)).await;
+    let permit = match app.scrypt_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "auth worker busy"),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        app_for_task
+            .auth
+            .login(&username, &password, Some(ip))
+    })
+    .await;
     match res {
         Ok(Ok(user)) => {
             let name = user["username"].as_str().unwrap_or("").to_string();
@@ -326,7 +573,9 @@ async fn auth_login(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     }
 }
 
-async fn auth_logout(State(app): State<Arc<AppState>>) -> Response {
+async fn auth_logout(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let cookie = cookie_from_headers(&headers, crate::auth::SESSION_COOKIE);
+    app.auth.revoke_cookie(cookie.as_deref());
     with_cookie(json!({ "ok": true }), app.auth.clear_cookie())
 }
 
@@ -341,17 +590,38 @@ async fn ai_providers_get(State(app): State<Arc<AppState>>) -> Response {
     Json(config).into_response()
 }
 
-async fn ai_providers_post(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_providers_post(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
     if let Some(active) = b.get("active") {
-        let provider = active.get("provider").and_then(|p| p.as_str()).unwrap_or("");
-        let model = active.get("model").and_then(|m| m.as_str()).unwrap_or("");
-        if !provider.is_empty() {
-            app.ai.set_active(provider, model);
+        if active.is_object() {
+            let provider = active.get("provider").and_then(|p| p.as_str()).unwrap_or("");
+            let model = active.get("model").and_then(|m| m.as_str()).unwrap_or("");
+            if !provider.is_empty() {
+                if let Err(e) = app.ai.set_active(provider, model) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": e })),
+                    )
+                        .into_response();
+                }
+            }
         }
     }
     if let (Some(provider), Some(patch)) = (b.get("provider").and_then(|p| p.as_str()), b.get("patch")) {
-        app.ai.set_provider(provider, patch);
+        if let Err(e) = app.ai.set_provider(provider, patch) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
     }
     let mut config = app.ai.public_config();
     if let Some(o) = config.as_object_mut() {
@@ -360,7 +630,14 @@ async fn ai_providers_post(State(app): State<Arc<AppState>>, body: Bytes) -> Res
     Json(config).into_response()
 }
 
-async fn ai_test(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_test(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
     let provider = s(&b, "provider");
     match app.ai.test_provider(&provider).await {
@@ -369,7 +646,14 @@ async fn ai_test(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     }
 }
 
-async fn ai_chat(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_chat(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
     let messages = b.get("messages").cloned().unwrap_or(json!([]));
     match app
@@ -395,19 +679,29 @@ async fn ai_agents_get(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     Json(json!({ "agents": agents::agent_roster(&room), "bridge": room.bridge_connected() }))
         .into_response()
 }
 
-async fn ai_agents_post(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_agents_post(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let task = s(&b, "task").trim().to_string();
     if task.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "task required");
     }
-    let agent = agents::spawn_agent(
+    match agents::spawn_agent(
         &room,
         app.ai_ref(),
         SpawnOpts {
@@ -419,17 +713,30 @@ async fn ai_agents_post(State(app): State<Arc<AppState>>, body: Bytes) -> Respon
             mode: if s(&b, "mode") == "ask" { "ask" } else { "agent" }.to_string(),
             speed: non_empty(s(&b, "speed")),
         },
-    );
-    Json(json!({ "ok": true, "agent": agent })).into_response()
+    ) {
+        Ok(agent) => Json(json!({ "ok": true, "agent": agent })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 fn non_empty(v: String) -> Option<String> {
     if v.trim().is_empty() { None } else { Some(v) }
 }
 
-async fn ai_agents_stop(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_agents_stop(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     if b.get("all").and_then(|a| a.as_bool()).unwrap_or(false) {
         agents::stop_all_agents(&room);
     } else {
@@ -438,20 +745,37 @@ async fn ai_agents_stop(State(app): State<Arc<AppState>>, body: Bytes) -> Respon
     Json(json!({ "ok": true, "agents": agents::agent_roster(&room) })).into_response()
 }
 
-async fn ai_policy(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_policy(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
     let room_name = s(&b, "room");
-    let room = app.get_room(if room_name.is_empty() { "studio" } else { &room_name });
+    let room = room_or!(
+        app,
+        if room_name.is_empty() { "studio" } else { room_name.as_str() }
+    );
     let auto = s(&b, "policy") == "auto";
     room.policy_auto
         .store(auto, std::sync::atomic::Ordering::SeqCst);
     Json(json!({ "ok": true, "policy": if auto { "auto" } else { "ask" } })).into_response()
 }
 
-async fn ai_approval(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn ai_approval(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
-    let ok = b.get("ok").map(|v| *v != json!(false)).unwrap_or(true);
+    let room = room_or!(app, &s(&b, "room"));
+    let ok = b.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let resolved = room.resolve_approval(&s(&b, "id"), ok);
     Json(json!({ "ok": resolved })).into_response()
 }
@@ -460,15 +784,25 @@ async fn ai_bridge(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     Json(json!({ "connected": room.bridge_connected() })).into_response()
 }
 
 // ---------- demo bots ----------
 
-async fn demo_post(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn demo_post(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&app, &headers) {
+        return resp;
+    }
     let b = parse_body(&body);
-    let room = app.get_room(&s(&b, "room"));
+    let room = room_or!(app, &s(&b, "room"));
     let on = b.get("on").map(|v| *v != json!(false)).unwrap_or(true);
     if on {
         let count = b.get("count").and_then(|c| c.as_u64());
@@ -484,7 +818,10 @@ async fn demo_get(
     State(app): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
     let bots: Vec<String> = room.bots.lock().unwrap().keys().cloned().collect();
     Json(json!({ "active": !bots.is_empty(), "bots": bots })).into_response()
 }

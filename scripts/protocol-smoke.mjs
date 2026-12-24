@@ -220,7 +220,7 @@ async function main() {
 
   console.log('\n[9] auth: register, cookie session, me, logout');
   const user = 'smoke_' + Math.random().toString(36).slice(2, 8);
-  const reg = await api('/api/auth/register', { username: user, password: 'secret1' });
+  const reg = await api('/api/auth/register', { username: user, password: 'secret12' });
   ok('register returns user', reg.data?.ok === true && reg.data?.user?.username === user);
   const me = await api('/api/auth/me', null, reg.cookie);
   ok('me returns the session user', me.data?.user?.username === user);

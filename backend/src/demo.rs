@@ -204,7 +204,11 @@ async fn bot_loop(mut bot: Bot) {
         };
         if let Some(file) = picked.as_ref() {
             {
-                let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let ext = file
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 bot.file = Some(file.clone());
 
                 // retire this bot's previous note (insert -> delete rhythm)

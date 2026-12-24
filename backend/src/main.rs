@@ -28,7 +28,7 @@ mod terminal;
 mod util;
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
@@ -58,7 +58,8 @@ async fn main() {
     let bind_host = std::env::var("CS_BIND")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .unwrap_or_else(|| "0.0.0.0".to_string());
+        // Loopback only by default; set CS_BIND=0.0.0.0 explicitly for LAN access.
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -73,18 +74,19 @@ async fn main() {
     }
 
     let serve_dir = tower_http::services::ServeDir::new(&out_dir)
-        .append_index_html_on_directories(true)
-        .not_found_service(tower_http::services::ServeDir::new(&out_dir).append_index_html_on_directories(true));
+        .append_index_html_on_directories(true);
 
     let router = axum::Router::new()
         .merge(api::router())
         .route("/ws", axum::routing::get(hub::ws_route))
         .fallback_service(serve_dir)
         .layer(axum::extract::DefaultBodyLimit::max(1_000_000))
+        .layer(axum::middleware::from_fn(origin_guard_mw))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             rate_limit_mw,
         ))
+        .layer(axum::middleware::from_fn(security_headers_mw))
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), port))
@@ -105,6 +107,44 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server error");
+}
+
+/// Reject cross-site state-changing requests (CSRF / DNS-rebinding guard).
+async fn origin_guard_mw(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    if !api::origin_allowed(req.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "ok": false, "error": "forbidden origin" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Baseline hardening headers on every response (API + static frontend).
+async fn security_headers_mw(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+    }
+    res
 }
 
 /// Per-IP rate limit on every request (API + websocket upgrades).

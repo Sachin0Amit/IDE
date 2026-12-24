@@ -4,6 +4,23 @@ import crypto from 'node:crypto';
 import * as Y from 'yjs';
 import { applyAwarenessUpdate } from 'y-protocols/awareness.js';
 import { getRoom } from './rooms.mjs';
+import { isAllowedOrigin } from './api.mjs';
+import { cookieFromReq, userForCookie, SESSION_COOKIE } from './auth.mjs';
+
+const WS_SLOTS_PER_IP = 24;
+const wsSlots = new Map();
+
+function clientIp(req) {
+  const addr = req.socket?.remoteAddress || '';
+  return String(addr).replace(/^::ffff:/, '');
+}
+
+function rejectUpgrade(socket, status, body) {
+  try {
+    socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  } catch { /* ignore */ }
+  try { socket.destroy(); } catch { /* ignore */ }
+}
 
 const PREFIX_Y = 0;
 const PREFIX_AWARENESS = 1;
@@ -70,12 +87,25 @@ export function attachWs(httpServer) {
     let url;
     try { url = new URL(req.url, 'http://sandbox'); } catch { return; }
     if (url.pathname !== '/ws') return; // let anything else (e.g. dev HMR) pass through
-    if (url.searchParams.get('bridge') === '1' && !validBridgeToken(extractBridgeToken(req, url))) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+    if (!isAllowedOrigin(req)) {
+      rejectUpgrade(socket, '403 Forbidden', 'forbidden origin');
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    if (url.searchParams.get('bridge') === '1' && !validBridgeToken(extractBridgeToken(req, url))) {
+      rejectUpgrade(socket, '403 Forbidden', 'invalid bridge token');
+      return;
+    }
+    const ip = clientIp(req);
+    const slots = wsSlots.get(ip) || 0;
+    if (slots >= WS_SLOTS_PER_IP) {
+      rejectUpgrade(socket, '429 Too Many Requests', 'too many sockets from this address');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      ws._csIp = ip;
+      wsSlots.set(ip, slots + 1);
+      wss.emit('connection', ws, req);
+    });
   });
 
   wss.on('connection', (ws, req) => {
@@ -90,6 +120,8 @@ export function attachWs(httpServer) {
     const color = HEX_COLOR_RE.test(rawColor) ? rawColor : '#4f8cff';
     const room = getRoom(roomName);
     const isBridge = url.searchParams.get('bridge') === '1';
+    const user = userForCookie(cookieFromReq(req, SESSION_COOKIE));
+    const canWrite = !!user || isBridge;
     const meta = { id: crypto.randomBytes(6).toString('hex'), name, color, clientId: null };
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
@@ -104,10 +136,14 @@ export function attachWs(httpServer) {
     ws.on('message', (data, isBinary) => {
       try {
         if (isBinary) {
+          // Bridge sockets are RPC-only and guests are read-only: neither may
+          // push CRDT document updates.
+          if (isBridge) return;
           const arr = data instanceof Uint8Array ? data : new Uint8Array(data);
           if (arr.length < 1) return;
           const payload = arr.subarray(1);
           if (arr[0] === PREFIX_Y) {
+            if (!canWrite) return;
             // Only accept structs and delete-set entries owned by clients this
             // room already knows. A stale tab from before a server restart
             // would otherwise push old state back into a fresh room.
@@ -147,7 +183,10 @@ export function attachWs(httpServer) {
         }
         const msg = JSON.parse(data.toString());
         if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
-        if (isBridge && room.handleBridgeMessage(ws, msg)) return;
+        if (isBridge) {
+          room.handleBridgeMessage(ws, msg);
+          return;
+        }
         if (msg.t === 'register' && Number.isInteger(msg.clientId)) {
           const cid = msg.clientId;
           if (cid < 0 || cid > Number.MAX_SAFE_INTEGER) return;
@@ -160,11 +199,13 @@ export function attachWs(httpServer) {
           room.knownClients.add(cid);
           room.sendPresence();
         } else if (msg.t === 'chat') {
+          if (!canWrite) return;
           const text = String(msg.text || '').slice(0, 4000);
           if (!text.trim()) return;
           const e = room.appendLog({ type: 'chat', role: 'user', author: name, text });
           room.broadcastJson({ t: 'chat', msg: { id: e.id, ts: e.ts, type: 'chat', role: 'user', author: name, text } });
         } else if (msg.t === 'voice' && meta.clientId != null) {
+          if (!canWrite) return;
           const from = meta.clientId;
           if (msg.kind === 'join') {
             // tell the joiner who is already in the call (excluding self); tell everyone else
@@ -203,6 +244,12 @@ export function attachWs(httpServer) {
         if (!ownedByOther) room.voiceLeave(meta.clientId);
       }
       room.removeConn(ws);
+      const ipKey = ws._csIp;
+      if (ipKey) {
+        const n = (wsSlots.get(ipKey) || 1) - 1;
+        if (n <= 0) wsSlots.delete(ipKey);
+        else wsSlots.set(ipKey, n);
+      }
     };
     ws.on('close', cleanup);
     ws.on('error', cleanup);

@@ -156,7 +156,7 @@ export default function Studio() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ room: roomName, policy: settings.approvalPolicy }),
     }).catch(() => { /* ignore */ });
-  }, [roomName, settings.approvalPolicy]);
+  }, [roomName, settings.approvalPolicy, account]);
 
   const setSetting = useCallback((key, value) => {
     setSettings((s) => ({ ...s, [key]: value }));
@@ -574,6 +574,10 @@ export default function Studio() {
         body: JSON.stringify({ room: roomName, path: p }),
         signal: ac.signal,
       });
+      if (res.status === 401) {
+        setLoginOpen(true);
+        throw new Error('sign in required');
+      }
       if (!res.ok) throw new Error(`check failed (${res.status})`);
       const data = await res.json();
       if (checkAbortRef.current === ac) setProblems(data.problems || []);
@@ -599,6 +603,10 @@ export default function Studio() {
         body: JSON.stringify({ room: roomName }),
         signal: ac.signal,
       });
+      if (res.status === 401) {
+        setLoginOpen(true);
+        throw new Error('sign in required');
+      }
       if (!res.ok) throw new Error(`check failed (${res.status})`);
       const data = await res.json();
       if (checkAbortRef.current !== ac) return;
@@ -626,6 +634,11 @@ export default function Studio() {
     setPanelTab('output');
     try {
       const r = await room.runFile(path);
+      if (r?.status === 401) {
+        setLoginOpen(true);
+        notif.notify('Sign in required to run code.', { severity: 'warn' });
+        return;
+      }
       const ok = !!(r && r.ok && !r.error);
       notif.notify(ok ? `Ran ${path} (${r.durationMs}ms)` : `Run failed: ${path}${r?.error ? ` — ${r.error}` : ''}`, {
         severity: ok ? 'info' : 'error',
@@ -642,6 +655,11 @@ export default function Studio() {
     const snap = { ...currentRef.current };
     try {
       const res = await room.saveCheckpoint(name);
+      if (res?.status === 401) {
+        setLoginOpen(true);
+        notif.notify('Sign in required to save checkpoints.', { severity: 'warn' });
+        return false;
+      }
       if (!res || res.ok === false || res.error) {
         notif.notify(`Checkpoint failed: ${res?.error || 'server rejected save'}`, { severity: 'error' });
         return false;
@@ -698,6 +716,10 @@ export default function Studio() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ room: roomName, cmd, name: user.name }),
       });
+      if (res.status === 401) {
+        setLoginOpen(true);
+        throw new Error('sign in required');
+      }
       if (!res.ok) throw new Error(`terminal failed (${res.status})`);
       const data = await res.json();
       if (data.clear) setTerminalFeed([]);
@@ -914,7 +936,12 @@ export default function Studio() {
     })).then((res) => {
       if (!res || res.ok === false || res.error || !res.agent) {
         if (capturedPreTurn && !agentBusyRef.current) preTurnRef.current = null;
-        if (res?.error) notif.notify(`Agent failed to start: ${res.error}`, { severity: 'error' });
+        if (res?.status === 401) {
+          setLoginOpen(true);
+          notif.notify('Sign in required to start agents.', { severity: 'warn' });
+        } else if (res?.error) {
+          notif.notify(`Agent failed to start: ${res.error}`, { severity: 'error' });
+        }
       }
     }).catch((e) => {
       if (capturedPreTurn && !agentBusyRef.current) preTurnRef.current = null;
@@ -1030,6 +1057,16 @@ export default function Studio() {
       );
     }
   }, [room, openFile, notif]);
+
+  const handleToggleDemo = useCallback(async (on) => {
+    const res = await room.toggleDemo(on);
+    if (res?.status === 401) {
+      setLoginOpen(true);
+      notif.notify('Sign in required to toggle simulated peers.', { severity: 'warn' });
+    } else if (res?.ok === false && res?.error) {
+      notif.notify(`Simulated peers failed: ${res.error}`, { severity: 'error' });
+    }
+  }, [room, notif]);
 
   const handleAccount = useCallback(() => {
     if (account) {
@@ -1632,7 +1669,7 @@ export default function Studio() {
               onOpenFile={openFile}
               peers={room.peers.filter((p) => p.clientId !== room.awarenessState?.clientID || p.ai)}
               demoActive={room.demoActive}
-              onToggleDemo={room.toggleDemo}
+              onToggleDemo={handleToggleDemo}
             />
           ) : active ? (
             <>
@@ -1670,7 +1707,7 @@ export default function Studio() {
               onOpenFile={openFile}
               peers={room.peers.filter((p) => p.clientId !== room.awarenessState?.clientID || p.ai)}
               demoActive={room.demoActive}
-              onToggleDemo={room.toggleDemo}
+              onToggleDemo={handleToggleDemo}
             />
           ) : (
             <div className="editor-empty">Loading…</div>
@@ -1818,6 +1855,10 @@ export default function Studio() {
                       body: JSON.stringify({ active: next }),
                     })
                       .then((res) => {
+                        if (res.status === 401) {
+                          setLoginOpen(true);
+                          throw new Error('sign in required');
+                        }
                         if (!res.ok) throw new Error(`save failed (${res.status})`);
                         return room.refreshAI();
                       })
@@ -1828,7 +1869,7 @@ export default function Studio() {
               )}
               chat={room.chat}
               agentStatus={room.agentStatus}
-        agentCount={room.aiAgents.length}
+              agentCount={room.aiAgents.length}
               agentBusy={agentBusy}
               activeFile={activePath && !activePath.startsWith('~') ? activePath : ''}
               onSend={onSend}
@@ -1868,7 +1909,7 @@ export default function Studio() {
         liveCount={live.events.length}
         demoActive={room.demoActive}
         selfId={room.awarenessState?.clientID}
-        onToggleDemo={room.toggleDemo}
+        onToggleDemo={handleToggleDemo}
         onCopyLink={copyLink}
         onOpenScm={() => { setActivityView('scm'); setSidebarOpen(true); }}
         onSaveCheckpoint={() => saveCheckpointNow()}

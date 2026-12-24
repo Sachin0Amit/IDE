@@ -84,6 +84,7 @@ fn spawn_sidecar(
     let mut cmd = Command::new(bin);
     cmd.env("PORT", port.to_string())
         .env("CS_BIND", "127.0.0.1")
+        .env("CS_COOKIE_SECURE", "0")
         .env("CS_OUT_DIR", out_dir)
         .env("CS_DATA_DIR", data_dir)
         .env("CS_ROOT", root_dir)
