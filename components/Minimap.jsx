@@ -1,6 +1,12 @@
 'use client';
 
 import { useCallback, useEffect, useRef } from 'react';
+import { EditorView } from '@codemirror/view';
+
+function computeRowH(height, lines) {
+  const avail = Math.max(1, height - 8);
+  return Math.min(4, avail / Math.max(lines, 1));
+}
 
 // Canvas minimap (VS Code style): one tiny bar per line, viewport slider,
 // click / drag to scroll. Redraws on `tick` (doc or scroll changed).
@@ -14,29 +20,31 @@ export default function Minimap({ view, tick, theme }) {
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
-    if (!canvas || !wrap || !view) return;
+    if (!canvas || !wrap || !view || view.isDestroyed) return;
     const w = wrap.clientWidth;
     const h = wrap.clientHeight;
     if (w === 0 || h === 0) return;
     const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
     }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     const doc = view.state.doc;
-    const lines = doc.lines;
-    const rowH = Math.max(2, Math.min(4, Math.floor((h - 8) / Math.max(lines, 1))));
+    const lines = Math.max(doc.lines, 1);
     const topPad = 4;
+    const rowH = computeRowH(h, lines);
+    const step = Math.max(1, Math.floor(1 / Math.max(rowH, 0.001)));
+    const barH = Math.max(1, rowH > 2 ? rowH - 1 : rowH);
 
     const getLine = (i) => {
       try { return doc.line(i).text; } catch { return ''; }
     };
 
-    for (let i = 1; i <= lines; i++) {
+    for (let i = 1; i <= lines; i += step) {
       const text = getLine(i);
       if (!text.trim()) continue;
       const y = topPad + (i - 1) * rowH;
@@ -52,45 +60,55 @@ export default function Minimap({ view, tick, theme }) {
       const len = Math.min(text.trim().length * 1.05, w - x - 3);
       ctx.fillStyle = color;
       ctx.globalAlpha = 0.85;
-      ctx.fillRect(x, y, Math.max(len, 2), Math.max(rowH - 1, 1));
+      ctx.fillRect(x, y, Math.max(len, 2), barH);
     }
     ctx.globalAlpha = 1;
 
     // viewport slider
     const sd = view.scrollDOM;
-    const first = view.state.doc.lineAt(
-      Math.min(Math.max(view.posAtCoords({ x: 0, y: sd.scrollTop + 2 }) ?? 0, 0), view.state.doc.length)
-    );
-    const visibleLines = Math.max(1, Math.round(sd.clientHeight / view.defaultLineHeight));
+    const block = view.lineBlockAtHeight(Math.max(0, sd.scrollTop));
+    const first = doc.lineAt(Math.min(Math.max(block.from, 0), doc.length));
+    const lineHeight = view.defaultLineHeight || 18;
+    const visibleLines = Math.max(1, Math.round(sd.clientHeight / lineHeight));
+    const clampedH = Math.min(Math.max(14, visibleLines * rowH), h);
+    const maxTop = Math.max(0, h - clampedH);
+    const sy = topPad + (first.number - 1) * rowH;
+    const top = Math.min(Math.max(sy, 0), maxTop);
     const slider = sliderRef.current;
     if (slider) {
-      const sy = topPad + (first.number - 1) * rowH;
-      const sh = Math.max(14, visibleLines * rowH);
-      slider.style.top = `${Math.min(Math.max(sy, 0), h - sh)}px`;
-      slider.style.height = `${Math.min(sh, h)}px`;
+      slider.style.top = `${top}px`;
+      slider.style.height = `${clampedH}px`;
     }
+    const pct = maxTop > 0 ? Math.round((top / maxTop) * 100) : 0;
+    wrap.setAttribute('aria-valuenow', String(pct));
   }, [view, theme]);
 
   useEffect(() => { draw(); }, [draw, tick]);
 
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => { draw(); });
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [draw]);
+
   // ---------- interactions ----------
   const lineAtY = (clientY) => {
     const wrap = wrapRef.current;
-    if (!wrap || !view) return 1;
+    if (!wrap || !view || view.isDestroyed) return 1;
+    const lines = Math.max(view.state.doc.lines, 1);
     const y = clientY - wrap.getBoundingClientRect().top - 4;
-    const rowH = Math.max(2, Math.min(4, Math.floor((wrap.clientHeight - 8) / Math.max(view.state.doc.lines, 1))));
-    return Math.max(1, Math.round(y / rowH) + 1);
+    const rowH = computeRowH(wrap.clientHeight, lines);
+    return Math.min(lines, Math.max(1, Math.round(y / rowH) + 1));
   };
 
   const scrollToLine = (line) => {
-    if (!view) return;
-    const l = view.state.doc.line(Math.min(line, view.state.doc.lines));
+    if (!view || view.isDestroyed) return;
+    const doc = view.state.doc;
+    const l = doc.line(Math.min(Math.max(1, line), doc.lines));
     view.dispatch({
-      selection: { anchor: l.from },
-      effects: view.state.field
-        ? []
-        : [],
-      scrollIntoView: true,
+      effects: EditorView.scrollIntoView(l.from, { y: 'start' }),
     });
   };
 
@@ -113,8 +131,13 @@ export default function Minimap({ view, tick, theme }) {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
       role="scrollbar"
       aria-label="Minimap"
+      aria-orientation="vertical"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={0}
     >
       <canvas ref={canvasRef} />
       <div className="minimap-slider" ref={sliderRef} />

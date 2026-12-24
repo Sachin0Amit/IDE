@@ -6,7 +6,7 @@
 // cursor, a name label, and per-author change highlights — exactly like a
 // second browser tab would produce.
 import * as Y from 'yjs';
-import { Awareness } from 'y-protocols/awareness.js';
+import { Awareness, removeAwarenessStates } from 'y-protocols/awareness.js';
 
 const BOT_DEFS = [
   { name: 'Nova', color: '#22d3ee' },
@@ -31,8 +31,6 @@ const COMMENT_FOR = (ext, text) => {
   return `// ${text}`;
 };
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 class BotPeer {
   constructor(room, def) {
     this.room = room;
@@ -42,6 +40,8 @@ class BotPeer {
     this.edits = 0;
     this.file = null;
     this.last = null;
+    this.sleepTimer = null;
+    this.sleepResolve = null;
 
     this.doc = new Y.Doc();
     this.awareness = new Awareness(this.doc);
@@ -63,6 +63,31 @@ class BotPeer {
     this.loop();
   }
 
+  sleep(ms) {
+    if (!this.alive) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.sleepResolve = resolve;
+      this.sleepTimer = setTimeout(() => {
+        this.sleepTimer = null;
+        this.sleepResolve = null;
+        resolve();
+      }, ms);
+      this.sleepTimer.unref?.();
+    });
+  }
+
+  cancelSleep() {
+    if (this.sleepTimer) {
+      clearTimeout(this.sleepTimer);
+      this.sleepTimer = null;
+    }
+    if (this.sleepResolve) {
+      const r = this.sleepResolve;
+      this.sleepResolve = null;
+      r();
+    }
+  }
+
   syncFromRoom() {
     try {
       const update = Y.encodeStateAsUpdate(this.room.doc, Y.encodeStateVector(this.doc));
@@ -71,6 +96,7 @@ class BotPeer {
   }
 
   setCursor(file, index) {
+    if (!this.alive) return;
     const ytext = this.doc.getText(`file:${file}`);
     if (!ytext) return;
     const pos = Y.createRelativePositionFromTypeIndex(
@@ -95,13 +121,13 @@ class BotPeer {
       this.doc.transact(() => ytext.insert(pos, text[i]));
       pos += 1;
       if (i % 3 === 0) this.setCursor(file, pos);
-      await sleep(34 + Math.random() * 40);
+      await this.sleep(34 + Math.random() * 40);
     }
     this.setCursor(file, pos);
   }
 
   async loop() {
-    await sleep(1200 + Math.random() * 2500);
+    await this.sleep(1200 + Math.random() * 2500);
     while (this.alive) {
       try {
         this.syncFromRoom();
@@ -109,7 +135,6 @@ class BotPeer {
         if (file) {
           this.file = file;
           const ext = String(file).split('.').pop().toLowerCase();
-          const text = this.room.fileText(file);
 
           // Retire this bot's previous note so the workspace stays clean and
           // the feed shows a realistic insert -> delete rhythm.
@@ -125,6 +150,9 @@ class BotPeer {
             } catch { /* ignore */ }
             this.last = null;
           }
+
+          // Re-read after retiring the previous note so offset matches current text.
+          const text = this.room.fileText(file);
 
           if (this.edits < 10 && ext !== 'json') {
             const note = COMMENT_FOR(ext, `${this.name}: ${NOTES[Math.floor(Math.random() * NOTES.length)]}`);
@@ -144,16 +172,15 @@ class BotPeer {
           }
         }
       } catch { /* ignore */ }
-      await sleep(9000 + Math.random() * 7000);
+      await this.sleep(9000 + Math.random() * 7000);
     }
   }
 
   destroy() {
     this.alive = false;
+    this.cancelSleep();
     try {
-      this.awareness.setLocalStateField('user', null);
-      this.awareness.setLocalStateField('cursor', null);
-      this.room.broadcastAwareness(this.awareness, [this.awareness.clientID]);
+      removeAwarenessStates(this.awareness, [this.awareness.clientID], 'server');
       this.awareness.destroy();
       this.doc.destroy();
     } catch { /* ignore */ }

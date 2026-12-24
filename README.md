@@ -63,10 +63,12 @@ Reduce motion, high contrast, larger interface text, always-on cursor labels and
 The IDE server cannot see your disk. Run the bridge on your computer:
 
 ```bash
-node bridge/local-bridge.mjs --dir ~/code/my-app --room studio
+BRIDGE_TOKEN=your-secret node bridge/local-bridge.mjs --dir ~/code/my-app --room studio
 # or against a remote deployment:
-node bridge/local-bridge.mjs --dir . --room studio --url wss://your-ide.example.com
+BRIDGE_TOKEN=your-secret node bridge/local-bridge.mjs --dir . --room studio --url wss://your-ide.example.com
 ```
+
+The bridge requires `BRIDGE_TOKEN` (matching the server's `BRIDGE_TOKEN` environment variable) unless `CS_ALLOW_OPEN_BRIDGE=1` is explicitly set for local, unauthenticated testing.
 
 Once connected, the agent panel shows **Local bridge connected**, and an agent can use `local_exec` to read, write and run commands inside that directory — and only that directory. Combine it with several agents to have one write tests while another refactors, all on your real project.
 
@@ -182,6 +184,30 @@ No Rust toolchain? The Node fallback still works: `npm run build:node && npm sta
 
 For development: `npm run dev` (in-process Next dev server through the legacy Node backend).
 
+## Desktop installers (Linux & Windows)
+
+CloudStudio IDE ships as a **Tauri v2** desktop application (`src-tauri/`) that bundles the static frontend (`out/`) and the Rust backend (`cloudstudio-server`) sidecar. At launch it binds strictly to `127.0.0.1` on an ephemeral free port, stores user data in your OS app-data directory, and cleanly stops the backend when you close the window.
+
+### Build locally
+
+```bash
+npm install
+npm run build:desktop
+```
+
+Outputs:
+- **Linux** (`src-tauri/target/release/bundle/`): `.deb`, `.rpm`, and `.AppImage`
+  - Debian/Ubuntu prerequisites: `sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libfuse2 xdg-utils librsvg2-dev patchelf libssl-dev build-essential libxdo-dev rpm`
+  - Fedora prerequisites: `sudo dnf install webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel librsvg2-devel openssl-devel rpm-build`
+- **Windows** (`src-tauri/target/release/bundle/`): NSIS setup installer (`.exe`) and `.msi` (installs WebView2 automatically if missing)
+  - Prerequisites: Node.js ≥ 18, Rust (MSVC toolchain), and Visual Studio Build Tools with C++ workload
+
+### Automated releases (GitHub Actions)
+
+`.github/workflows/desktop-release.yml` builds native Linux and Windows installers in CI on manual dispatch (`workflow_dispatch`) or whenever you push a version tag (`git tag v1.0.0 && git push --tags`), attaching `.deb`, `.rpm`, `.AppImage`, `.exe`, and `.msi` files to the GitHub Release. It uses least-privilege `contents: read` permissions by default (scoping `contents: write` strictly to the `release` job), validates `vX.Y.Z` tag format, installs `libayatana-appindicator3-dev`, `libfuse2`, and `xdg-utils` on Ubuntu 22.04, and sets `APPIMAGE_EXTRACT_AND_RUN=1` for headless AppImage bundling.
+
+> **Note:** On desktop, configure AI providers in **Settings → AI Providers** (or via environment variables). The sandboxed Z.AI Node helper is only used when running from the repo checkout with Node installed.
+
 Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end.
 
 ### AI
@@ -193,6 +219,8 @@ Out of the box the room uses Z.AI through the bundled SDK. To use other provider
 - Node.js ≥ 18 (build + dev mode; the production server itself is Rust)
 - Rust toolchain ≥ 1.75 (only to build the backend: `npm run build:rust`)
 - Python 3 (optional, for `.py` runs and checks)
+- `CS_BIND`: bind address for the server (defaults to `127.0.0.1`; set `CS_BIND=0.0.0.0` to expose on your LAN or for multi-device access)
+- `BRIDGE_TOKEN` / `CS_ALLOW_OPEN_BRIDGE`: `local-bridge.mjs` requires `BRIDGE_TOKEN` unless `CS_ALLOW_OPEN_BRIDGE=1` is explicitly set
 - No database — everything persists under `data/rooms/`
 
 ## Keyboard shortcuts

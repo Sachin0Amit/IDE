@@ -8,11 +8,11 @@ import PeerAvatar from './PeerAvatar';
 // Status bar: room, branch, problems, agent state, live collaboration
 // presence, cursor position, language and the simulated-peers switch.
 export default function StatusBar({
-  roomName, status, dirtyCount, problems, cursor, selection, language, tabSize,
+  roomName, dirtyCount, problems, cursor, selection, language, tabSize,
   peers, aiPeer, agentBusy, agentStatus, autoReply, notifCount,
   liveCount = 0, demoActive = false, onToggleDemo, selfId, agentCount = 0,
-  voice, onJoinVoice, accountName = null, onOpenLogin,
-  onCopyLink, onOpenScm, onOpenProblems, onCycleTabSize, onToggleAutoReply, onToggleAgent, onBell, onOpenPalette,
+  voice, onJoinVoice, accountName = null, onOpenLogin, onAccount,
+  onCopyLink, onOpenScm, onSaveCheckpoint, onOpenProblems, onCycleTabSize, onToggleAutoReply, onToggleAgent, onBell, onOpenPalette,
 }) {
   const errors = problems.filter((p) => p.severity !== 'warning').length;
   const warnings = problems.filter((p) => p.severity === 'warning').length;
@@ -31,10 +31,10 @@ export default function StatusBar({
           <IconGitBranch width={13} height={13} /> main
           {dirtyCount > 0 ? <span>↑{dirtyCount}</span> : null}
         </button>
-        <button className="sb-item" title="Save checkpoint (Ctrl+S)" onClick={onOpenScm}>
+        <button className="sb-item" title="Save checkpoint (Ctrl+S)" onClick={onSaveCheckpoint || onOpenScm}>
           <IconSync width={13} height={13} />
         </button>
-        <button className="sb-item" title="No problems" onClick={onOpenProblems}>
+        <button className="sb-item" title={errors || warnings ? `${errors} error${errors === 1 ? '' : 's'}, ${warnings} warning${warnings === 1 ? '' : 's'}` : 'No problems'} onClick={onOpenProblems}>
           <IconErrorCircle width={13} height={13} /> {errors}
           <IconWarn width={13} height={13} /> {warnings}
         </button>
@@ -56,8 +56,8 @@ export default function StatusBar({
         )}
         <button
           className="sb-item"
-          title={accountName ? `Signed in as ${accountName}` : 'Sign in to keep your identity across rooms'}
-          onClick={accountName ? undefined : onOpenLogin}
+          title={accountName ? `Signed in as ${accountName} — click to sign out` : 'Sign in to keep your identity across rooms'}
+          onClick={accountName ? onAccount : onOpenLogin}
           style={accountName ? { color: 'var(--accent)' } : undefined}
         >
           {accountName ? `${accountName}` : 'sign in'}

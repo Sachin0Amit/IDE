@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import PeerAvatar from './PeerAvatar';
 import {
   FileChip, IconChevronRight, IconNewFile, IconNewFolder, IconRefresh,
-  IconCollapseAll, IconClose, IconFolder, IconChevronDown,
+  IconCollapseAll, IconClose, IconFolder, IconChevronDown, IconSave,
   IconSymbolMethod, IconSymbolClass, IconSymbolVariable,
 } from './Icons.jsx';
 
@@ -30,31 +30,69 @@ function buildTree(paths) {
   return root;
 }
 
+function ancestorDirs(prefix) {
+  const clean = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  if (!clean) return [];
+  const parts = clean.split('/').filter(Boolean);
+  const out = [];
+  for (let i = 0; i < parts.length; i++) out.push(parts.slice(0, i + 1).join('/'));
+  return out;
+}
+
 // Explorer: OPEN EDITORS / WORKSPACE tree / OUTLINE.
 export default function ExplorerView({
   files, openEditors, dirtySet, active, symbols, roomName, filePeers = {},
-  onOpen, onOpenToSide, onCloseTab, onActivateGroup, onCreate, onDelete, onRename,
-  onJump, onFileCtx, createSignal = 0, renameRequest = null,
+  onOpen, onCloseTab, onActivateGroup, onCreate, onRename, onImportFiles,
+  onJump, onFileCtx, createSignal = null, renameRequest = null,
 }) {
   const [showOpen, setShowOpen] = useState(true);
   const [showTree, setShowTree] = useState(true);
   const [showOutline, setShowOutline] = useState(true);
   const [expanded, setExpanded] = useState(() => new Set());
-  const [creating, setCreating] = useState(null); // {prefix}
+  const [creating, setCreating] = useState(null); // {prefix, folder?}
   const [draft, setDraft] = useState('');
+  const [createError, setCreateError] = useState('');
   const [renaming, setRenaming] = useState(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef(null);
+  const createGuardRef = useRef(false);
+  const renameGuardRef = useRef(false);
+
+  const expandPath = (dir) => {
+    const dirs = ancestorDirs(dir);
+    if (!dirs.length) return;
+    setExpanded((s) => {
+      const next = new Set(s);
+      for (const d of dirs) next.add(d);
+      return next;
+    });
+  };
 
   useEffect(() => {
-    if (createSignal > 0) setCreating({ prefix: '' });
+    if (!createSignal) return;
+    createGuardRef.current = false;
+    setCreateError('');
+    if (typeof createSignal === 'object' && createSignal.n) {
+      const prefix = createSignal.prefix || '';
+      if (prefix) expandPath(prefix);
+      setCreating({ prefix });
+      setDraft('');
+    } else if (typeof createSignal === 'number' && createSignal > 0) {
+      setCreating({ prefix: '' });
+      setDraft('');
+    }
   }, [createSignal]);
 
   useEffect(() => {
     if (renameRequest?.path) {
+      renameGuardRef.current = false;
+      const slash = renameRequest.path.lastIndexOf('/');
+      if (slash > 0) expandPath(renameRequest.path.slice(0, slash));
       setRenaming(renameRequest.path);
       setRenameDraft(renameRequest.path.split('/').pop());
     }
-  }, [renameRequest?.n]);
+  }, [renameRequest?.n, renameRequest?.path]);
 
   const tree = useMemo(() => buildTree(files), [files]);
 
@@ -64,24 +102,43 @@ export default function ExplorerView({
     return next;
   });
 
-  const submitNew = () => {
-    if (!creating) return;
+  const submitNew = (fromBlur = false) => {
+    if (!creating || createGuardRef.current) return;
+    if (creating.folder) {
+      const folder = draft.trim().replace(/^\/+|\/+$/g, '');
+      if (fromBlur || !folder) { setCreating(null); setDraft(''); setCreateError(''); return; }
+      expandPath(folder);
+      createGuardRef.current = false;
+      setCreating({ prefix: folder });
+      setDraft('');
+      setCreateError('');
+      return;
+    }
     const name = draft.trim().replace(/^\/+/, '');
-    if (!name) { setCreating(null); return; }
+    if (!name) { setCreating(null); setCreateError(''); return; }
     const full = creating.prefix ? `${creating.prefix}/${name}` : name;
-    if (onCreate(full)) { setDraft(''); setCreating(null); }
+    if (onCreate(full)) {
+      createGuardRef.current = true;
+      setDraft('');
+      setCreateError('');
+      setCreating(null);
+    } else {
+      setCreateError('File already exists or name is invalid.');
+    }
   };
 
   const submitRename = () => {
-    if (!renaming) return;
+    if (!renaming || renameGuardRef.current) return;
+    renameGuardRef.current = true;
     const name = renameDraft.trim();
-    if (name && name !== renaming) onRename(renaming, name);
+    const curName = renaming.split('/').pop();
+    if (name && name !== curName) onRename(renaming, name);
     setRenaming(null);
   };
 
-  const fileCtx = (e, p) => {
+  const fileCtx = (e, p, isFolder = false) => {
     e.preventDefault();
-    onFileCtx?.(e, p);
+    onFileCtx?.(e, p, isFolder);
   };
 
   const renderDir = (node, depth) => {
@@ -92,7 +149,7 @@ export default function ExplorerView({
           className="tree-row tree-folder"
           style={{ paddingLeft: 6 + depth * 12 }}
           onClick={() => toggleDir(node.path)}
-          onContextMenu={(e) => fileCtx(e, node.path)}
+          onContextMenu={(e) => fileCtx(e, node.path, true)}
         >
           {isOpen ? <IconChevronDown width={12} height={12} /> : <IconChevronRight width={12} height={12} />}
           <IconFolder width={15} height={15} />
@@ -108,37 +165,74 @@ export default function ExplorerView({
     );
   };
 
-  const renderFile = (p, depth) => (
-    <div
-      key={p}
-      className={`tree-row ${p === active ? 'active' : ''}`}
-      style={{ paddingLeft: 10 + depth * 12 }}
-      onClick={() => onOpen(p)}
-      onContextMenu={(e) => fileCtx(e, p)}
-      title={p}
-    >
-      <FileChip path={p} size={16} />
-      <span className="tree-label">{p.split('/').pop()}</span>
-      {filePeers?.[p]?.length ? (
-        <span className="file-presence">
-          {filePeers[p].slice(0, 2).map((pe) => (
-            <PeerAvatar key={pe.clientId} name={pe.name} color={pe.color} ai={pe.ai} size="sm" title={`${pe.name} is in ${p}`} />
-          ))}
-        </span>
-      ) : null}
-      {dirtySet.has(p) ? <span className="dirty-dot" /> : null}
-    </div>
-  );
+  const renderFile = (p, depth) => {
+    if (renaming === p) {
+      return (
+        <div key={p} className={`tree-row ${p === active ? 'active' : ''}`} style={{ paddingLeft: 10 + depth * 12 }} onClick={(e) => e.stopPropagation()}>
+          <FileChip path={p} size={16} />
+          <input
+            autoFocus
+            className="newfile-input"
+            style={{ flex: 1, minWidth: 0, margin: 0, width: 'auto' }}
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') { e.preventDefault(); submitRename(); }
+              if (e.key === 'Escape') { e.preventDefault(); renameGuardRef.current = true; setRenaming(null); }
+            }}
+            onBlur={submitRename}
+            spellCheck={false}
+          />
+        </div>
+      );
+    }
+    return (
+      <div
+        key={p}
+        className={`tree-row ${p === active ? 'active' : ''}`}
+        style={{ paddingLeft: 10 + depth * 12 }}
+        onClick={() => onOpen(p)}
+        onContextMenu={(e) => fileCtx(e, p)}
+        title={p}
+      >
+        <FileChip path={p} size={16} />
+        <span className="tree-label">{p.split('/').pop()}</span>
+        {filePeers?.[p]?.length ? (
+          <span className="file-presence">
+            {filePeers[p].slice(0, 2).map((pe) => (
+              <PeerAvatar key={pe.clientId} name={pe.name} color={pe.color} ai={pe.ai} size="sm" title={`${pe.name} is in ${p}`} />
+            ))}
+          </span>
+        ) : null}
+        {dirtySet.has(p) ? <span className="dirty-dot" /> : null}
+      </div>
+    );
+  };
 
   return (
     <div className="view">
       <div className="view-head">
         <span>Explorer</span>
         <div className="view-actions">
-          <button className="icon-btn sm" title="New File…" onClick={() => setCreating({ prefix: '' })}><IconNewFile width={14} height={14} /></button>
-          <button className="icon-btn sm" title="New Folder…" onClick={() => { setDraft(''); setCreating({ prefix: '', folder: true }); }}><IconNewFolder width={14} height={14} /></button>
-          <button className="icon-btn sm" title="Refresh" onClick={() => setExpanded(new Set())}><IconRefresh width={14} height={14} /></button>
-          <button className="icon-btn sm" title="Collapse All" onClick={() => setExpanded(new Set())}><IconCollapseAll width={14} height={14} /></button>
+          <button className="icon-btn sm" title="New File…" aria-label="New File" onClick={() => { createGuardRef.current = false; setCreateError(''); setDraft(''); setCreating({ prefix: '' }); }}><IconNewFile width={14} height={14} /></button>
+          <button className="icon-btn sm" title="New Folder…" aria-label="New Folder" onClick={() => { createGuardRef.current = false; setCreateError(''); setDraft(''); setCreating({ prefix: '', folder: true }); }}><IconNewFolder width={14} height={14} /></button>
+          {onImportFiles ? (
+            <>
+              <button className="icon-btn sm" title="Import files from your computer" aria-label="Import files" onClick={() => fileInputRef.current?.click()}><IconSave width={13} height={13} /></button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  onImportFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </>
+          ) : null}
+          <button className="icon-btn sm" title="Refresh" aria-label="Refresh" onClick={() => { setCreating(null); setRenaming(null); setDraft(''); setCreateError(''); }}><IconRefresh width={14} height={14} /></button>
+          <button className="icon-btn sm" title="Collapse All" aria-label="Collapse All" onClick={() => setExpanded(new Set())}><IconCollapseAll width={14} height={14} /></button>
         </div>
       </div>
 
@@ -174,21 +268,35 @@ export default function ExplorerView({
           <span className="count">{files.length || ''}</span>
         </div>
         {showTree ? (
-          <div className="tree">
+          <div
+            className={`tree ${dragOver ? 'drag-over' : ''}`}
+            style={dragOver ? { outline: '1px dashed var(--accent)', outlineOffset: -2 } : undefined}
+            onDragOver={(e) => { if (onImportFiles && e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); setDragOver(true); } }}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(false); }}
+            onDrop={(e) => {
+              if (!onImportFiles || !e.dataTransfer?.files?.length) return;
+              e.preventDefault();
+              setDragOver(false);
+              onImportFiles(e.dataTransfer.files);
+            }}
+          >
             {creating ? (
-              <input
-                autoFocus
-                className="newfile-input"
-                placeholder={creating.folder ? 'folder name' : 'file name e.g. utils.js'}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') { if (creating.folder) { setExpanded((s) => new Set([...s, draft.trim()])); setCreating({ prefix: draft.trim() }); setDraft(''); } else submitNew(); }
-                  if (e.key === 'Escape') { setCreating(null); setDraft(''); }
-                }}
-                onBlur={submitNew}
-                spellCheck={false}
-              />
+              <>
+                <input
+                  autoFocus
+                  className="newfile-input"
+                  placeholder={creating.folder ? 'folder name' : (creating.prefix ? `${creating.prefix}/file.js` : 'file name e.g. utils.js')}
+                  value={draft}
+                  onChange={(e) => { setDraft(e.target.value); if (createError) setCreateError(''); }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') { e.preventDefault(); submitNew(false); }
+                    if (e.key === 'Escape') { e.preventDefault(); createGuardRef.current = true; setCreating(null); setDraft(''); setCreateError(''); }
+                  }}
+                  onBlur={() => submitNew(true)}
+                  spellCheck={false}
+                />
+                {createError ? <div style={{ color: 'var(--err)', fontSize: 11, padding: '2px 8px 4px' }}>{createError}</div> : null}
+              </>
             ) : null}
             {[...tree.dirs.values()].sort((a, b) => a.name.localeCompare(b.name)).map((d) => renderDir(d, 0))}
             {tree.files.map((p) => renderFile(p, 0))}
@@ -212,18 +320,6 @@ export default function ExplorerView({
           </div>
         ))) : null}
       </div>
-      {renaming ? (
-        <input
-          autoFocus
-          className="newfile-input"
-          style={{ margin: '0 8px 8px', width: 'calc(100% - 16px)' }}
-          value={renameDraft}
-          onChange={(e) => setRenameDraft(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') submitRename(); if (e.key === 'Escape') setRenaming(null); }}
-          onBlur={submitRename}
-          spellCheck={false}
-        />
-      ) : null}
     </div>
   );
 }

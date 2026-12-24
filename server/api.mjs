@@ -1,6 +1,6 @@
 // HTTP API for the studio. Everything runs in the custom server process so it
 // shares room state with the WebSocket hub.
-import { getRoom } from './rooms.mjs';
+import { getRoom, roomCount } from './rooms.mjs';
 import { runCode, languageFor, checkSyntax } from './runner.mjs';
 import { runTerminalCommand } from './terminal.mjs';
 import { agentTurn } from './agent.mjs';
@@ -12,10 +12,42 @@ import {
 import { publicConfig, setProvider, setActive, testProvider, chatCompletion, PROVIDERS } from './ai-hub.mjs';
 import { spawnAgent, agentRoster, stopAgent, stopAllAgents } from './agents.mjs';
 
+const MAX_BODY_BYTES = 1_000_000;
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('body too large');
+    this.status = 413;
+  }
+}
+
+function isAllowedOrigin(req) {
+  const origin = req.headers?.origin;
+  if (!origin) return true;
+  const host = req.headers?.host;
+  if (!host) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === String(host).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export async function handleApi(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
   try {
-    if (route === 'GET /api/health') return json(res, 200, { ok: true });
+    if (req.method === 'POST' && !isAllowedOrigin(req)) {
+      return json(res, 403, { error: 'forbidden origin' });
+    }
+    if (route === 'GET /api/health') {
+      return json(res, 200, {
+        ok: true,
+        server: 'node',
+        version: '1.0.0',
+        uptimeMs: Math.floor(process.uptime() * 1000),
+        rooms: roomCount(),
+      });
+    }
     if (route === 'GET /api/room') {
       const room = getRoom(url.searchParams.get('room'));
       return json(res, 200, {
@@ -32,9 +64,12 @@ export async function handleApi(req, res, url) {
       const p = String(body.path || '');
       if (!room.filePaths().includes(p)) return json(res, 400, { error: 'file not found' });
       const language = languageFor(p);
-      if (!language || language === 'html') return json(res, 400, { error: 'only javascript/python files can run' });
+      if (!language || language === 'html') {
+        return json(res, 400, { error: 'only javascript/python/c/c++/perl/rust files can run' });
+      }
+      const actor = String(body.name || 'user').trim().slice(0, 24) || 'user';
       const r = await runCode({ language, path: p, files: room.filesSnapshot() });
-      broadcastExec(room, p, r, body.name || 'user');
+      broadcastExec(room, p, r, actor);
       return json(res, 200, r);
     }
     if (route === 'POST /api/agent') {
@@ -55,7 +90,12 @@ export async function handleApi(req, res, url) {
     if (route === 'POST /api/terminal') {
       const body = await readBody(req);
       const room = getRoom(body.room);
-      const r = await runTerminalCommand(room, body.cmd);
+      const cmd = String(body.cmd || '');
+      const actor = String(body.name || 'user').trim().slice(0, 24) || 'user';
+      const r = await runTerminalCommand(room, cmd);
+      if (cmd.trim()) {
+        r.entry = room.recordTerminal(actor, cmd.trim(), r.output || '', !!r.clear);
+      }
       return json(res, 200, r);
     }
     if (route === 'POST /api/check') {
@@ -69,7 +109,7 @@ export async function handleApi(req, res, url) {
     if (route === 'POST /api/check-all') {
       const body = await readBody(req);
       const room = getRoom(body.room);
-      const files = room.filePaths().filter((p) => /\.(js|mjs|cjs|py)$/i.test(p)).slice(0, 30);
+      const files = room.filePaths().filter((p) => /\.(js|mjs|cjs|py|rs)$/i.test(p)).slice(0, 30);
       const snapshot = room.filesSnapshot();
       const problems = [];
       for (const p of files) {
@@ -100,9 +140,18 @@ export async function handleApi(req, res, url) {
     if (route === 'GET /api/preview') {
       const room = getRoom(url.searchParams.get('room'));
       const p = String(url.searchParams.get('path') || 'index.html');
-      const html = room.filePaths().includes(p) ? room.fileText(p) : '<h1>no preview</h1>';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(html);
+      const headers = {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': 'sandbox allow-scripts',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (!/\.html?$/i.test(p)) {
+        res.writeHead(400, headers);
+        return res.end('<h1>only html files can be previewed</h1>');
+      }
+      const exists = room.filePaths().includes(p);
+      res.writeHead(exists ? 200 : 404, headers);
+      return res.end(exists ? room.fileText(p) : '<h1>no preview</h1>');
     }
     // ---------- auth ----------
     const sendSession = (res, username, user) => {
@@ -118,13 +167,13 @@ export async function handleApi(req, res, url) {
     }
     if (route === 'POST /api/auth/register') {
       const body = await readBody(req);
-      const r = register(body.username, body.password);
+      const r = await register(body.username, body.password);
       if (r.error) return json(res, 200, { ok: false, error: r.error });
       return sendSession(res, r.user.username, r.user);
     }
     if (route === 'POST /api/auth/login') {
       const body = await readBody(req);
-      const r = login(body.username, body.password);
+      const r = await login(body.username, body.password);
       if (r.error) return json(res, 200, { ok: false, error: r.error });
       return sendSession(res, r.user.username, r.user);
     }
@@ -140,8 +189,12 @@ export async function handleApi(req, res, url) {
     }
     if (route === 'POST /api/ai/providers') {
       const body = await readBody(req);
-      if (body.active) setActive(body.active.provider, body.active.model);
-      if (body.provider && body.patch) setProvider(body.provider, body.patch);
+      try {
+        if (body.active && typeof body.active === 'object') setActive(body.active.provider, body.active.model);
+        if (body.provider && body.patch) setProvider(body.provider, body.patch);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
       return json(res, 200, { ok: true, ...publicConfig() });
     }
     if (route === 'POST /api/ai/test') {
@@ -177,7 +230,8 @@ export async function handleApi(req, res, url) {
       const agent = spawnAgent(room, {
         task: task.slice(0, 4000),
         provider: body.provider, model: body.model,
-        name: body.name, mode: body.mode === 'ask' ? 'ask' : 'agent',
+        name: body.name, color: body.color,
+        mode: body.mode === 'ask' ? 'ask' : 'agent',
         speed: body.speed,
       });
       return json(res, 200, { ok: true, agent: { id: agent.id, name: agent.name, color: agent.color } });
@@ -198,7 +252,7 @@ export async function handleApi(req, res, url) {
     if (route === 'POST /api/ai/approval') {
       const body = await readBody(req);
       const room = getRoom(body.room);
-      const ok = room.resolveApproval(String(body.id || ''), body.ok !== false);
+      const ok = room.resolveApproval(String(body.id || ''), body.ok === true);
       return json(res, 200, { ok });
     }
     if (route === 'GET /api/ai/bridge') {
@@ -223,29 +277,64 @@ export async function handleApi(req, res, url) {
     }
     return json(res, 404, { error: 'not found' });
   } catch (e) {
-    console.error('api error:', route, e.message);
-    return json(res, 500, { error: e.message });
+    if (e instanceof PayloadTooLargeError || e?.status === 413) {
+      return json(res, 413, { error: 'body too large' });
+    }
+    console.error('api error:', route, e?.message || e);
+    return json(res, 500, { error: 'internal server error' });
   }
 }
 
 function broadcastExec(room, p, r, actor) {
+  const timedOut = !!r.timedOut;
   const e = room.appendLog({
-    type: 'exec', actor, path: p, ok: r.ok,
+    type: 'exec', actor, path: p, ok: r.ok, timedOut,
     output: (r.output || '').slice(0, 8000), durationMs: r.durationMs,
   });
-  room.broadcastJson({ t: 'exec', msg: { id: e.id, ts: e.ts, type: 'exec', actor, path: p, ok: r.ok, output: e.output, durationMs: r.durationMs } });
+  room.broadcastJson({
+    t: 'exec',
+    msg: { id: e.id, ts: e.ts, type: 'exec', actor, path: p, ok: r.ok, timedOut, output: e.output, durationMs: r.durationMs },
+  });
 }
 
 function json(res, status, obj) {
+  if (res.headersSent || res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(obj));
 }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 1e6) { reject(new Error('body too large')); req.destroy(); } });
-    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { resolve({}); } });
-    req.on('error', reject);
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    req.on('data', (c) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        done(new PayloadTooLargeError());
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) done(null, parsed);
+        else done(null, {});
+      } catch {
+        done(null, {});
+      }
+    });
+    req.on('error', (err) => done(err));
   });
 }

@@ -1,8 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { IconSparkle, IconSend, IconMic } from './Icons.jsx';
-import { FileChip } from './Icons.jsx';
+import { IconSparkle, IconSend, IconMic, FileChip } from './Icons.jsx';
 
 const SUGGESTIONS = [
   'Explain this file',
@@ -14,7 +13,7 @@ const SUGGESTIONS = [
 // Agent Manager dock (Antigravity style): shared room chat + AI agent with
 // two modes (Agent / Ask), live status, suggestion chips, context chip.
 export default function ChatPanel({
-  chat, agentStatus, agentBusy, activeFile, onSend, autoReply, setAutoReply, mode, setMode, hub,
+  chat, agentStatus, agentBusy, activeFile, onSend, autoReply, setAutoReply, mode, setMode, hub, onNotify,
 }) {
   const [text, setText] = useState('');
   const [showSuggest, setShowSuggest] = useState(true);
@@ -31,7 +30,7 @@ export default function ChatPanel({
       return;
     }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { alert('Speech recognition is not available in this browser.'); return; }
+    if (!SR) { onNotify?.('Speech recognition is not available in this browser.'); return; }
     const rec = new SR();
     rec.lang = navigator.language || 'en-US';
     rec.interimResults = true;
@@ -44,20 +43,33 @@ export default function ChatPanel({
     rec.onerror = () => { setListening(false); recRef.current = null; };
     recRef.current = rec;
     setListening(true);
-    try { rec.start(); } catch { setListening(false); }
+    try {
+      rec.start();
+    } catch {
+      recRef.current = null;
+      setListening(false);
+    }
   };
+
+  useEffect(() => () => {
+    if (recRef.current) {
+      try { recRef.current.abort?.(); } catch { /* ignore */ }
+      recRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const el = logRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [chat, agentStatus]);
 
-  const submit = (t) => {
+  const submit = (t, forceReply) => {
     const body = String(t ?? text).trim();
     if (!body) return;
-    setText('');
-    setShowSuggest(false);
-    onSend(body, true);
+    if (onSend(body, forceReply ?? autoReply) !== false) {
+      setText('');
+      setShowSuggest(false);
+    }
   };
 
   return (
@@ -88,7 +100,7 @@ export default function ChatPanel({
             <div className="who">
               {m.role === 'ai' ? `✦ ${m.author || 'AI Agent'}` : m.author}
               <span className="when" style={{ color: 'var(--text-faint)', fontSize: 10 }}>
-                {new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                {Number.isFinite(m.ts) ? new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
               </span>
             </div>
             <div className="bubble">{m.text}</div>
@@ -103,7 +115,7 @@ export default function ChatPanel({
       {showSuggest && chat.length === 0 ? (
         <div className="chat-suggestions">
           {SUGGESTIONS.map((s) => (
-            <button key={s} className="chip" onClick={() => submit(`${s}${activeFile ? ` (${activeFile})` : ''}`)}>{s}</button>
+            <button key={s} className="chip" onClick={() => submit(`${s}${activeFile ? ` (${activeFile})` : ''}`, true)}>{s}</button>
           ))}
         </div>
       ) : null}
@@ -116,21 +128,28 @@ export default function ChatPanel({
           ) : null}
           <textarea
             value={text}
+            aria-label={mode === 'ask' ? 'Ask about the codebase' : 'Command the agent'}
             placeholder={mode === 'ask' ? 'Ask about the codebase…' : 'Command the agent — e.g. “add a sieve.py and run it”'}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+                e.preventDefault();
+                submit();
+              }
             }}
           />
         </div>
         <button
+          type="button"
           className={`voice-btn ${listening ? 'on' : ''}`}
           onClick={toggleVoice}
+          aria-label={listening ? 'Stop listening' : 'Dictate with your microphone'}
+          aria-pressed={listening}
           title={listening ? 'Stop listening' : 'Dictate with your microphone'}
         >
           <IconMic width={15} height={15} />
         </button>
-        <button className="send" onClick={() => submit()} disabled={!text.trim()} title="Send (Enter)">
+        <button type="button" className="send" onClick={() => submit()} disabled={!text.trim()} aria-label="Send message" title="Send (Enter)">
           <IconSend width={15} height={15} />
         </button>
       </div>

@@ -2,12 +2,16 @@
 // It edits the shared CRDT documents (so every client sees the edits live),
 // moves a visible "AI Agent" cursor, runs code in the sandbox, and reports
 // back in the shared chat.
-import ZAI from 'z-ai-web-dev-sdk';
 import { runCode, languageFor } from './runner.mjs';
+import { isValidPath } from './rooms.mjs';
 
 let zaiPromise = null;
 function getZai() {
-  if (!zaiPromise) zaiPromise = ZAI.create().catch((e) => { zaiPromise = null; throw e; });
+  if (!zaiPromise) {
+    zaiPromise = import('z-ai-web-dev-sdk')
+      .then((m) => m.default.create())
+      .catch((e) => { zaiPromise = null; throw e; });
+  }
   return zaiPromise;
 }
 
@@ -18,19 +22,20 @@ const MAX_TOTAL_CHARS = 14000;
 
 export async function agentTurn(room, message, { mode = 'agent' } = {}) {
   const files = room.filePaths();
-  const active = files.includes(room.lastActiveFile) ? room.lastActiveFile : files[0];
-  room.setAiCursor(active, 0);
-  room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'turn-start', path: active });
-  broadcastAction(room, 'turn-start', active);
+  const active = files.includes(room.lastActiveFile) ? room.lastActiveFile : (files[0] || null);
+  if (active) room.setAiCursor(active, 0);
+  room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'turn-start', path: active || '' });
+  broadcastAction(room, 'turn-start', active || '');
 
-  const history = room.chatHistory(12)
+  const history = room.log
     .filter((m) => m.type === 'chat')
+    .slice(-12)
     .map((m) => `${m.role === 'ai' ? 'AI' : m.author}: ${m.text}`)
     .join('\n');
 
-  let userPrompt = buildUserPrompt(message, room, history);
+  const userPrompt = buildUserPrompt(message, room, history);
   const system = mode === 'ask' ? ASK_PROMPT : SYSTEM_PROMPT;
-  const conversation = [{ role: 'assistant', content: system }, { role: 'user', content: userPrompt }];
+  const conversation = [{ role: 'system', content: system }, { role: 'user', content: userPrompt }];
 
   for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
     const raw = await chat(conversation);
@@ -41,6 +46,7 @@ export async function agentTurn(room, message, { mode = 'agent' } = {}) {
       break;
     }
     if (parsed.say) say(room, String(parsed.say));
+    if (mode === 'ask') break; // hard-enforce read-only Ask mode
     const actions = Array.isArray(parsed.actions) ? parsed.actions.slice(0, MAX_ACTIONS) : [];
     if (actions.length === 0) break;
 
@@ -51,10 +57,11 @@ export async function agentTurn(room, message, { mode = 'agent' } = {}) {
     }
     const needsFollowUp = results.some((r) => r.error || r.followUp);
     if (!needsFollowUp || iter === MAX_ITERATIONS - 1) break;
+    conversation.push({ role: 'assistant', content: raw });
     conversation.push({ role: 'user', content: `Tool results:\n${JSON.stringify(results, null, 2)}\n\nContinue if needed (same JSON format). If you just wrote runnable code, run it now with run_file. If everything is done, reply with {"say": "...", "actions": []}.` });
   }
-  room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'turn-end', path: active });
-  broadcastAction(room, 'turn-end', active);
+  room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'turn-end', path: active || '' });
+  broadcastAction(room, 'turn-end', active || '');
   room.broadcastJson({ t: 'agent-done' });
 }
 
@@ -69,10 +76,10 @@ function status(room, text) {
 
 // Tell every viewer what the agent just did, so the live feed can show its
 // work alongside human edits (same shape as a CRDT-attributed change).
-function broadcastAction(room, tool, path, extra = {}) {
+function broadcastAction(room, tool, p, extra = {}) {
   room.broadcastJson({
     t: 'agent-action',
-    action: { id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ts: Date.now(), tool, path, ...extra },
+    action: { id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ts: Date.now(), tool, path: p, ...extra },
   });
 }
 
@@ -86,7 +93,7 @@ Reply with ONLY a JSON object — no markdown, no code fences, no commentary out
 Tools:
 - write_file {path, content} — create or fully replace a file with the given content.
 - edit_file {path, find, replace} — replace one exact string occurrence (prefer this for small changes).
-- run_file {path} — execute a file (javascript or python) in the sandbox and get its output.
+- run_file {path} — execute a file (javascript, python, c, c++, perl, or rust) in the sandbox and get its output.
 - read_file {path} — contents are already in your context, so you rarely need this.
 
 Rules:
@@ -122,34 +129,53 @@ function buildUserPrompt(message, room, history) {
 
 async function chat(messages) {
   const zai = await getZai();
-  const completion = await Promise.race([
-    zai.chat.completions.create({ messages, thinking: { type: 'disabled' } }),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('LLM timeout')), 120_000)),
-  ]);
-  return completion.choices?.[0]?.message?.content ?? '';
+  let timer;
+  try {
+    const completion = await Promise.race([
+      zai.chat.completions.create({ messages, thinking: { type: 'disabled' } }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('LLM timeout')), 120_000);
+        timer.unref?.();
+      }),
+    ]);
+    return completion.choices?.[0]?.message?.content ?? '';
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function parseJson(raw) {
-  if (!raw) return null;
-  // extract the first *balanced* JSON object (models sometimes append
-  // commentary or a second object after the real answer)
-  const start = raw.indexOf('{');
-  if (start === -1) return null;
-  let depth = 0, inStr = false, esc = false;
-  for (let i = start; i < raw.length; i++) {
-    const c = raw[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === '\\') esc = true;
-      else if (c === '"') inStr = false;
-    } else if (c === '"') inStr = true;
-    else if (c === '{') depth++;
-    else if (c === '}') {
-      depth--;
-      if (depth === 0) {
-        try { return JSON.parse(raw.slice(start, i + 1)); } catch { return null; }
+  if (!raw || typeof raw !== 'string') return null;
+  let searchFrom = 0;
+  while (searchFrom < raw.length) {
+    const start = raw.indexOf('{', searchFrom);
+    if (start === -1) return null;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let matched = false;
+    for (let i = start; i < raw.length; i++) {
+      const c = raw[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+      } else if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          matched = true;
+          try {
+            const parsed = JSON.parse(raw.slice(start, i + 1));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+          } catch { /* retry next '{' */ }
+          break;
+        }
       }
     }
+    searchFrom = start + 1;
+    if (!matched && searchFrom >= raw.length) return null;
   }
   return null;
 }
@@ -158,8 +184,8 @@ function parseJson(raw) {
 
 async function runAction(room, action) {
   const tool = action?.tool;
-  const p = String(action.path || '').replace(/^\/+/, '');
-  if (!p || p.includes('..')) return { tool, path: p, error: 'invalid path' };
+  const p = String(action?.path || '').trim().replace(/^\/+/, '');
+  if (!isValidPath(p)) return { tool, path: p, error: 'invalid path' };
 
   if (tool === 'write_file' || tool === 'create_file') {
     const content = String(action.content ?? '');
@@ -173,6 +199,7 @@ async function runAction(room, action) {
   }
 
   if (tool === 'edit_file') {
+    if (!room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
     const find = String(action.find ?? '');
     const replace = String(action.replace ?? '');
     if (!find) return { tool, path: p, error: 'empty find string' };
@@ -184,7 +211,7 @@ async function runAction(room, action) {
     room.doc.transact(() => {
       ytext.delete(idx, find.length);
       ytext.insert(idx, replace);
-    });
+    }, 'ai');
     room.setAiCursor(p, idx + replace.length);
     room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'edit_file', path: p });
     broadcastAction(room, 'edit_file', p, {
@@ -196,7 +223,9 @@ async function runAction(room, action) {
 
   if (tool === 'run_file') {
     const language = languageFor(p);
-    if (!language || language === 'html') return { tool, path: p, error: 'only javascript/python files can run' };
+    if (!language || language === 'html') {
+      return { tool, path: p, error: 'only javascript/python/c/c++/perl/rust files can run' };
+    }
     if (!room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
     status(room, `running ${p}`);
     const r = await runCode({ language, path: p, files: room.filesSnapshot() });
@@ -204,14 +233,15 @@ async function runAction(room, action) {
     room.appendLog({ type: 'ai-action', actor: 'ai', tool: 'run_file', path: p });
     broadcastAction(room, 'run_file', p, { bytes: (r.output || '').length });
     return {
-      tool, path: p, ok: r.ok, exitCode: r.exitCode, timedOut: r.timedOut,
+      tool, path: p, ok: r.ok, exitCode: r.exitCode, timedOut: !!r.timedOut,
       output: (r.output || '(no output)').slice(0, 1500),
       followUp: true, // let the agent see the output and react to it
     };
   }
 
   if (tool === 'read_file') {
-    return { tool, path: p, ok: true, content: room.fileText(p).slice(0, MAX_FILE_CHARS) };
+    if (!room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
+    return { tool, path: p, ok: true, content: room.fileText(p).slice(0, MAX_FILE_CHARS), followUp: true };
   }
 
   return { tool, path: p, error: `unknown tool: ${tool}` };
@@ -223,11 +253,11 @@ async function typeWrite(room, p, content) {
   const ytext = room.doc.getText(`file:${p}`);
   const existing = ytext.toString();
   if (existing === content) { room.setAiCursor(p, content.length); return; }
-  room.doc.transact(() => { if (ytext.length > 0) ytext.delete(0, ytext.length); });
+  room.doc.transact(() => { if (ytext.length > 0) ytext.delete(0, ytext.length); }, 'ai');
   const chunks = chunk(content, 48);
   let pos = 0;
   for (let i = 0; i < chunks.length; i++) {
-    room.doc.transact(() => { ytext.insert(pos, chunks[i]); });
+    room.doc.transact(() => { ytext.insert(pos, chunks[i]); }, 'ai');
     pos += chunks[i].length;
     if (i % 4 === 0) room.setAiCursor(p, pos);
     if (i < chunks.length - 1) await sleep(35);
@@ -236,17 +266,22 @@ async function typeWrite(room, p, content) {
 }
 
 function chunk(s, size) {
+  const chars = Array.from(s);
   const out = [];
-  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size));
+  for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join(''));
   return out.length ? out : [''];
 }
 
 function broadcastExec(room, p, r) {
+  const timedOut = !!r.timedOut;
   const e = room.appendLog({
-    type: 'exec', actor: 'ai', path: p, ok: r.ok,
+    type: 'exec', actor: 'ai', path: p, ok: r.ok, timedOut,
     output: (r.output || '').slice(0, 8000), durationMs: r.durationMs,
   });
-  room.broadcastJson({ t: 'exec', msg: { id: e.id, ts: e.ts, type: 'exec', actor: 'ai', path: p, ok: r.ok, output: e.output, durationMs: r.durationMs } });
+  room.broadcastJson({
+    t: 'exec',
+    msg: { id: e.id, ts: e.ts, type: 'exec', actor: 'ai', path: p, ok: r.ok, timedOut, output: e.output, durationMs: r.durationMs },
+  });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

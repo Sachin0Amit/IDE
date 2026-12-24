@@ -49,8 +49,16 @@ async fn main() {
         .unwrap_or_else(|_| {
             std::env::current_dir().expect("cannot determine working directory")
         });
-    let data_dir = root.join("data");
-    let out_dir = root.join("out");
+    let data_dir = std::env::var("CS_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("data"));
+    let out_dir = std::env::var("CS_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("out"));
+    let bind_host = std::env::var("CS_BIND")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -79,12 +87,13 @@ async fn main() {
         ))
         .with_state(app.clone());
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+    let listener = tokio::net::TcpListener::bind((bind_host.as_str(), port))
         .await
-        .unwrap_or_else(|e| panic!("cannot bind 0.0.0.0:{}: {}", port, e));
+        .unwrap_or_else(|e| panic!("cannot bind {}:{}: {}", bind_host, port, e));
     tracing::info!(
-        "CloudStudio Rust backend v{} listening on 0.0.0.0:{} (frontend: {})",
+        "CloudStudio Rust backend v{} listening on {}:{} (frontend: {})",
         env!("CARGO_PKG_VERSION"),
+        bind_host,
         port,
         if out_dir.join("index.html").exists() { "static export" } else { "MISSING" }
     );

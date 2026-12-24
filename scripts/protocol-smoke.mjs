@@ -1,9 +1,11 @@
 // Protocol smoke test for the CloudStudio backend: two real Yjs clients
 // (using the same libraries the browser uses) connect over WebSocket and
 // verify CRDT convergence, presence, chat, voice signalling, the
-// stale-struct guard, the sandboxed runner (rust), auth and the agents.
+// stale-struct guard, the sandboxed runner (rust), auth and optionally agents.
 //
-//   node scripts/protocol-smoke.mjs          # assumes the server on :3000
+//   node scripts/protocol-smoke.mjs            # assumes the server on :3000
+//   node scripts/protocol-smoke.mjs --with-ai  # also run live AI agent checks
+import { spawnSync } from 'node:child_process';
 import { WebSocket } from 'ws';
 import * as Y from 'yjs';
 import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protocols/awareness.js';
@@ -11,6 +13,8 @@ import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protoc
 const HTTP = process.env.SMOKE_HTTP || 'http://127.0.0.1:3000';
 const WS_URL = process.env.SMOKE_WS || 'ws://127.0.0.1:3000/ws';
 const ROOM = 'smoke-' + Math.random().toString(36).slice(2, 8);
+const WITH_AI = process.argv.includes('--with-ai');
+const FETCH_TIMEOUT_MS = 30_000;
 
 let passed = 0;
 let failed = 0;
@@ -29,20 +33,36 @@ async function waitFor(name, fn, timeoutMs = 15000) {
   return false;
 }
 
+function safeSend(ws, data) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(data);
+    return true;
+  }
+  return false;
+}
+
 function connect(name, color) {
   const ws = new WebSocket(`${WS_URL}?room=${ROOM}&name=${encodeURIComponent(name)}&color=${encodeURIComponent(color)}`);
   const doc = new Y.Doc();
   const awareness = new Awareness(doc);
-  const state = { ws, doc, awareness, hello: null, chats: [], voice: [], execs: [], checkpoints: null, agentEvents: [], agentsRoster: null, closed: false };
+  const state = {
+    ws, doc, awareness, hello: null, presence: [], chats: [], voice: [],
+    execs: [], checkpoints: null, agentEvents: [], agentsRoster: null,
+    closed: false, errors: [],
+  };
   let serverVector = null;
+
+  ws.on('error', (err) => {
+    state.errors.push(err.message);
+  });
 
   doc.on('update', (update, origin) => {
     if (origin !== 'server') {
-      ws.send(Buffer.concat([Buffer.from([0]), Buffer.from(update)]));
+      safeSend(ws, Buffer.concat([Buffer.from([0]), Buffer.from(update)]));
     }
   });
   awareness.on('update', () => {
-    ws.send(Buffer.concat([Buffer.from([1]), Buffer.from(encodeAwarenessUpdate(awareness, [doc.clientID]))]));
+    safeSend(ws, Buffer.concat([Buffer.from([1]), Buffer.from(encodeAwarenessUpdate(awareness, [doc.clientID]))]));
   });
 
   ws.on('message', (data, isBinary) => {
@@ -55,7 +75,7 @@ function connect(name, color) {
       else if (buf[0] === 3) {
         Y.applyUpdate(doc, payload, 'server');
         if (serverVector) {
-          ws.send(Buffer.concat([Buffer.from([0]), Buffer.from(Y.encodeStateAsUpdate(doc, serverVector))]));
+          safeSend(ws, Buffer.concat([Buffer.from([0]), Buffer.from(Y.encodeStateAsUpdate(doc, serverVector))]));
         }
       }
       return;
@@ -64,24 +84,31 @@ function connect(name, color) {
       const msg = JSON.parse(buf.toString('utf8'));
       if (msg.t === 'hello') {
         state.hello = msg;
-        ws.send(JSON.stringify({ t: 'register', clientId: doc.clientID }));
-        ws.send(Buffer.concat([Buffer.from([0]), Buffer.from(Y.encodeStateVector(doc))]));
-      } else if (msg.t === 'chat') state.chats.push(msg);
+        safeSend(ws, JSON.stringify({ t: 'register', clientId: doc.clientID }));
+        safeSend(ws, Buffer.concat([Buffer.from([2]), Buffer.from(Y.encodeStateVector(doc))]));
+      } else if (msg.t === 'presence') state.presence = msg.peers || [];
+      else if (msg.t === 'chat') state.chats.push(msg);
       else if (msg.t === 'voice') state.voice.push(msg);
       else if (msg.t === 'exec') state.execs.push(msg);
       else if (msg.t === 'checkpoints') state.checkpoints = msg;
-      else if (msg.t === 'agent-status' || msg.t === 'agent-action' || msg.t === 'agent-done' || msg.t === 'agents') state.agentEvents.push(msg);
+      else if (msg.t === 'agents') {
+        state.agentsRoster = msg.agents || [];
+        state.agentEvents.push(msg);
+      } else if (msg.t === 'agent-status' || msg.t === 'agent-action' || msg.t === 'agent-done') {
+        state.agentEvents.push(msg);
+      }
     } catch { /* ignore */ }
   });
   ws.on('close', () => { state.closed = true; });
   return state;
 }
 
-async function api(path, body, cookie) {
-  const res = await fetch(HTTP + path, {
+async function api(urlPath, body, cookie) {
+  const res = await fetch(HTTP + urlPath, {
     method: body ? 'POST' : 'GET',
     headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const setCookie = res.headers.get('set-cookie') || '';
   let data;
@@ -89,11 +116,17 @@ async function api(path, body, cookie) {
   return { status: res.status, data, cookie: setCookie.split(';')[0] };
 }
 
+function hasRustc() {
+  const res = spawnSync('rustc', ['--version'], { stdio: 'ignore' });
+  return res.status === 0;
+}
+
 async function main() {
   console.log(`room: ${ROOM}`);
   console.log('\n[1] health + room api');
   const health = await api('/api/health');
-  ok('health ok', health.data?.ok === true && health.data?.server === 'rust');
+  const serverKind = health.data?.server;
+  ok('health ok', health.data?.ok === true && (serverKind === 'rust' || serverKind === 'node'), JSON.stringify(health.data));
   const roomInfo = await api(`/api/room?room=${ROOM}`);
   ok('room api lists seeded files', Array.isArray(roomInfo.data?.files) && roomInfo.data.files.length > 0);
 
@@ -102,8 +135,8 @@ async function main() {
   const bob = connect('Bob', '#2dd4a7');
   ok('alice hello', await waitFor('hello', () => !!alice.hello));
   ok('bob hello', await waitFor('hello', () => !!bob.hello));
-  ok('hello carries epoch + chat + checkpoints', typeof alice.hello.epoch === 'string' && Array.isArray(alice.hello.chat) && Array.isArray(alice.hello.checkpoints));
-  ok('room fresh flag', alice.hello.fresh === true);
+  ok('hello carries epoch + chat + checkpoints', typeof alice.hello?.epoch === 'string' && Array.isArray(alice.hello?.chat) && Array.isArray(alice.hello?.checkpoints));
+  ok('room fresh flag', alice.hello?.fresh === true);
 
   // alice creates a rust file and types into it
   alice.doc.transact(() => {
@@ -123,25 +156,25 @@ async function main() {
   bob.awareness.setLocalStateField('file', 'smoke.rs');
   bob.awareness.setLocalStateField('user', { name: 'Bob', color: '#2dd4a7' });
   ok('alice presence lists bob', await waitFor('presence', () =>
-    (alice.agentEvents, true) && !!bob.hello && false || bob.awareness.getStates().size >= 1));
+    alice.presence.some((p) => p.clientId === bob.doc.clientID && p.name === 'Bob')));
   await sleep(600);
   ok('bob cursor state reached alice', alice.awareness.getStates().get(bob.doc.clientID)?.user?.name === 'Bob');
 
   console.log('\n[4] chat broadcast');
-  alice.ws.send(JSON.stringify({ t: 'chat', text: 'hello from alice' }));
+  safeSend(alice.ws, JSON.stringify({ t: 'chat', text: 'hello from alice' }));
   ok('bob sees the chat message', await waitFor('chat', () =>
     bob.chats.some((m) => m.msg?.author === 'Alice' && m.msg?.text === 'hello from alice')));
   const chatInLog = await api(`/api/room?room=${ROOM}`);
   ok('chat persisted in room history', chatInLog.data.chat.some((m) => m.text === 'hello from alice'));
 
   console.log('\n[5] voice signalling relay');
-  alice.ws.send(JSON.stringify({ t: 'voice', kind: 'join' }));
+  safeSend(alice.ws, JSON.stringify({ t: 'voice', kind: 'join' }));
   ok('joiner receives members list', await waitFor('members', () =>
     alice.voice.some((m) => m.kind === 'members')));
-  bob.ws.send(JSON.stringify({ t: 'voice', kind: 'join' }));
+  safeSend(bob.ws, JSON.stringify({ t: 'voice', kind: 'join' }));
   ok('others receive join event', await waitFor('voice join', () =>
     alice.voice.some((m) => m.kind === 'join' && m.name === 'Bob')));
-  alice.ws.send(JSON.stringify({ t: 'voice', kind: 'offer', to: bob.doc.clientID, payload: { sdp: 'fake' } }));
+  safeSend(alice.ws, JSON.stringify({ t: 'voice', kind: 'offer', to: bob.doc.clientID, payload: { sdp: 'fake' } }));
   ok('offer relayed to bob', await waitFor('offer relay', () =>
     bob.voice.some((m) => m.kind === 'offer' && m.from === alice.doc.clientID)));
 
@@ -150,19 +183,27 @@ async function main() {
   evil.getMap('files').set('evil.js', 1);
   evil.getText('file:evil.js').insert(0, 'stale content from a dead page');
   const evilWs = new WebSocket(`${WS_URL}?room=${ROOM}&name=Evil&color=%23ff0000`);
-  await new Promise((r) => evilWs.on('open', r));
+  evilWs.on('error', () => { /* expected if server closes */ });
+  await new Promise((resolve, reject) => {
+    evilWs.once('open', resolve);
+    evilWs.once('error', reject);
+  });
   const evilUpdate = Y.encodeStateAsUpdate(evil);
-  evilWs.send(Buffer.concat([Buffer.from([0]), Buffer.from(evilUpdate)])); // never registers
+  safeSend(evilWs, Buffer.concat([Buffer.from([0]), Buffer.from(evilUpdate)])); // never registers
   await sleep(1500);
   ok('unregistered structs dropped', !alice.doc.getMap('files').has('evil.js') && !bob.doc.getMap('files').has('evil.js'));
   evilWs.close();
 
   console.log('\n[7] sandboxed runner (rust + python)');
-  const run = await api('/api/run', { room: ROOM, path: 'smoke.rs', name: 'Alice' });
-  ok('rust file executes', run.data?.ok === true && (run.data?.output || '').includes('hello from the smoke test'), JSON.stringify(run.data).slice(0, 200));
+  if (serverKind === 'node' && !hasRustc()) {
+    console.log(' skip rust runner check (node backend without rustc installed)');
+  } else {
+    const run = await api('/api/run', { room: ROOM, path: 'smoke.rs', name: 'Alice' });
+    ok('rust file executes', run.data?.ok === true && (run.data?.output || '').includes('hello from the smoke test'), JSON.stringify(run.data).slice(0, 200));
+    ok('exec event broadcast to peers', await waitFor('exec', () => bob.execs.some((m) => m.msg?.path === 'smoke.rs')));
+  }
   const runPy = await api('/api/run', { room: ROOM, path: 'hello.py', name: 'Alice' });
   ok('python file executes', runPy.data?.ok === true, JSON.stringify(runPy.data).slice(0, 200));
-  ok('exec event broadcast to peers', await waitFor('exec', () => bob.execs.some((m) => m.msg?.path === 'smoke.rs')));
 
   console.log('\n[8] checkpoints + terminal + preview + replay');
   const cp = await api('/api/checkpoint', { room: ROOM, label: 'smoke checkpoint' });
@@ -170,7 +211,9 @@ async function main() {
   ok('checkpoint broadcast to peers', await waitFor('checkpoints', () => bob.checkpoints?.checkpoints?.some((c) => c.label === 'smoke checkpoint')));
   const term = await api('/api/terminal', { room: ROOM, cmd: 'ls' });
   ok('terminal ls lists files', (term.data?.output || '').includes('smoke.rs'));
-  const prev = await fetch(`${HTTP}/api/preview?room=${ROOM}&path=index.html`);
+  const prev = await fetch(`${HTTP}/api/preview?room=${ROOM}&path=index.html`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   ok('preview serves html', prev.status === 200 && (await prev.text()).includes('<'));
   const replay = await api(`/api/replay?room=${ROOM}`);
   ok('replay events exist', Array.isArray(replay.data?.events) && replay.data.events.length > 0);
@@ -186,20 +229,29 @@ async function main() {
   const out = await api('/api/auth/logout', {}, reg.cookie);
   ok('logout ok', out.data?.ok === true);
 
-  console.log('\n[10] legacy AI agent (Z.AI) round trip');
-  const agent = await api('/api/agent', { room: ROOM, message: 'Reply with exactly: smoke-ready', mode: 'ask' });
-  ok('agent accepted (202)', agent.status === 202);
-  const gotReply = await waitFor('legacy agent reply + agent-done', () =>
-    bob.chats.some((m) => m.msg?.role === 'ai') && bob.agentEvents.some((e) => e.t === 'agent-done'), 90000);
-  ok('legacy agent replied in chat and finished', gotReply);
+  if (WITH_AI) {
+    console.log('\n[10] legacy AI agent (Z.AI) round trip');
+    const agent = await api('/api/agent', { room: ROOM, message: 'Reply with exactly: smoke-ready', mode: 'ask' });
+    ok('agent accepted (202)', agent.status === 202);
+    const gotDone = await waitFor('legacy agent done', () =>
+      bob.chats.some((m) => m.msg?.role === 'ai') && bob.agentEvents.some((e) => e.t === 'agent-done'), 90000);
+    const aiMsgs = bob.chats.filter((m) => m.msg?.role === 'ai').map((m) => String(m.msg?.text || ''));
+    const hasLegacyErr = aiMsgs.some((t) => /^Agent error:/i.test(t));
+    ok('legacy agent replied cleanly without error', gotDone && !hasLegacyErr, aiMsgs.join(' | ').slice(0, 200));
 
-  console.log('\n[11] multi-agent engine (spawn → status → done)');
-  const spawn = await api('/api/ai/agents', { room: ROOM, task: 'Say "smoke agents work" and do nothing else. Use {"say": "...", "actions": []}.', speed: 'fast' });
-  ok('agent spawned', spawn.data?.ok === true && !!spawn.data?.agent?.id);
-  ok('agent turn events streamed', await waitFor('agent events', () =>
-    bob.agentEvents.some((e) => e.t === 'agent-action' && e.action?.tool === 'turn-start'), 90000));
-  ok('agent roster broadcast on finish', await waitFor('agents roster', () =>
-    bob.agentEvents.some((e) => e.t === 'agents' && Array.isArray(e.agents)), 90000));
+    console.log('\n[11] multi-agent engine (spawn → status → done)');
+    const spawn = await api('/api/ai/agents', { room: ROOM, task: 'Say "smoke agents work" and do nothing else. Use {"say": "...", "actions": []}.', speed: 'fast' });
+    const agentId = spawn.data?.agent?.id;
+    ok('agent spawned', spawn.data?.ok === true && !!agentId);
+    ok('agent turn events streamed', await waitFor('agent events', () =>
+      bob.agentEvents.some((e) => e.t === 'agent-action' && e.action?.tool === 'turn-start'), 90000));
+    const finished = await waitFor('agent finished', () =>
+      (bob.agentsRoster || []).some((a) => a.id === agentId && a.state !== 'working' && a.state !== 'queued'), 90000);
+    const finalAgent = (bob.agentsRoster || []).find((a) => a.id === agentId);
+    ok('agent completed with state=done and no error', finished && finalAgent?.state === 'done' && !finalAgent?.error, JSON.stringify(finalAgent));
+  } else {
+    console.log('\n[10-11] live AI agent checks skipped (pass --with-ai to enable)');
+  }
 
   console.log('\n[12] demo bots');
   const demo = await api('/api/demo', { room: ROOM, on: true, count: 2 });

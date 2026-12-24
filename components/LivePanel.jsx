@@ -1,11 +1,11 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import PeerAvatar from './PeerAvatar';
-import { IconSparkle } from './Icons.jsx';
 
-function when(ts) {
-  const d = Date.now() - ts;
+function when(ts, now) {
+  if (!Number.isFinite(ts)) return '';
+  const d = now - ts;
   if (d < 8000) return 'now';
   if (d < 60_000) return `${Math.floor(d / 1000)}s`;
   if (d < 3_600_000) return `${Math.floor(d / 60_000)}m`;
@@ -16,25 +16,43 @@ const TOOL_LABEL = {
   write_file: 'wrote',
   create_file: 'created',
   edit_file: 'edited',
+  delete_file: 'deleted',
   run_file: 'ran',
+  run_command: 'ran command',
+  local_exec: 'ran locally',
   read_file: 'read',
+  open_file: 'opened',
+  set_cursor: 'moved to',
+  open_panel: 'opened panel',
+  annotate: 'annotated',
+  checkpoint: 'checkpointed',
+  search_replace: 'replaced in',
+  notify: 'notified',
   'turn-start': 'started a turn in',
   'turn-end': 'finished a turn in',
+  'turn-error': 'hit an error',
 };
 
 // Real-time activity feed: every edit, by every peer (human or AI),
 // attributed and timestamped. Click a row to jump to the change.
 export default function LivePanel({ events = [], agentActions = [], onOpen }) {
   const [filter, setFilter] = useState('all');
+  const [now, setNow] = useState(() => Date.now());
 
   const rows = useMemo(() => {
     const merged = [
       ...events.map((e) => ({ ...e, kind: e.peer?.ai ? 'ai' : 'human' })),
       ...agentActions.map((a) => ({ ...a, kind: 'ai', isAction: true })),
     ];
-    merged.sort((a, b) => b.ts - a.ts);
+    merged.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     return merged.filter((r) => filter === 'all' || r.kind === filter).slice(0, 80);
   }, [events, agentActions, filter]);
+
+  useEffect(() => {
+    if (!rows.length) return undefined;
+    const iv = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(iv);
+  }, [rows.length > 0]);
 
   return (
     <div className="live-panel">
@@ -45,6 +63,7 @@ export default function LivePanel({ events = [], agentActions = [], onOpen }) {
         {['all', 'human', 'ai'].map((f) => (
           <button
             key={f}
+            type="button"
             className={`follow-btn ${filter === f ? 'on' : ''}`}
             onClick={() => setFilter(f)}
           >
@@ -61,16 +80,28 @@ export default function LivePanel({ events = [], agentActions = [], onOpen }) {
             and every edit appears here, attributed to its author.
           </div>
         ) : null}
-        {rows.map((r) => {
+        {rows.map((r, idx) => {
           const name = r.peer?.name || r.name || (r.kind === 'ai' ? 'AI Agent' : 'Guest');
           const color = r.peer?.color || r.color || '#d99a4e';
           const ai = r.kind === 'ai';
+          const canOpen = !!(r.path && r.tool !== 'turn-start');
+          const targetLine = r.ranges?.[0]?.from ?? r.line ?? 1;
+          const displayTarget = r.path || r.label || '';
+          const hasDiffStat = !!(r.added || r.removed);
           return (
             <div
-              key={r.id || `${r.ts}-${r.path}`}
+              key={`${r.isAction ? 'a' : 'e'}:${r.id ?? `${r.ts}-${idx}`}`}
               className={`live-row ${ai ? 'agent' : ''}`}
-              onClick={() => onOpen?.(r.path, r.ranges?.[0]?.from)}
-              title={r.path}
+              onClick={canOpen ? () => onOpen?.(r.path, targetLine) : undefined}
+              role={canOpen ? 'button' : undefined}
+              tabIndex={canOpen ? 0 : undefined}
+              onKeyDown={canOpen ? (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onOpen?.(r.path, targetLine);
+                }
+              } : undefined}
+              title={displayTarget || undefined}
             >
               {ai ? (
                 <PeerAvatar name="AI" color={color} ai size="sm" />
@@ -80,10 +111,10 @@ export default function LivePanel({ events = [], agentActions = [], onOpen }) {
               <span className="live-text">
                 <b>{name}</b>{' '}
                 {r.isAction ? (TOOL_LABEL[r.tool] || r.tool || 'touched') : 'changed'}{' '}
-                <span className="live-file">{r.path}</span>
+                {displayTarget ? <span className="live-file">{displayTarget}</span> : null}
                 {r.ranges?.length ? <span className="dim"> · line {r.ranges[0].from}</span> : null}
               </span>
-              {r.added != null || r.removed != null ? (
+              {hasDiffStat ? (
                 <span className="live-stat">
                   {r.added ? <span className="add">+{r.added}</span> : null}
                   {r.removed ? <span className="del">−{r.removed}</span> : null}
@@ -91,7 +122,7 @@ export default function LivePanel({ events = [], agentActions = [], onOpen }) {
               ) : r.bytes != null ? (
                 <span className="live-stat">{r.bytes} ch</span>
               ) : null}
-              <span className="live-time">{when(r.ts)}</span>
+              <span className="live-time">{when(r.ts, now)}</span>
             </div>
           );
         })}

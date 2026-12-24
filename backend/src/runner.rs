@@ -22,26 +22,42 @@ const MAX_OUTPUT: usize = 256 * 1024;
 /// the sandboxed child env does not carry, so we follow it to the actual
 /// toolchain binary once at startup).
 fn resolve_rustc() -> Option<String> {
-    // rustup-managed toolchain first: the ~/.cargo/bin/rustc shim is a
-    // proxy that needs RUSTUP_HOME at exec time, which the sandboxed child
-    // environment does not carry.
+    let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+    // rustup-managed toolchain first: the rustc shim is a proxy that needs
+    // RUSTUP_HOME at exec time, which the sandboxed child env does not carry.
     let rustup_home = std::env::var("RUSTUP_HOME").ok().map(PathBuf::from).or_else(|| {
-        std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".rustup"))
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .map(|h| PathBuf::from(h).join(".rustup"))
     });
     if let Some(home) = rustup_home {
         if let Ok(entries) = std::fs::read_dir(home.join("toolchains")) {
+            let mut stable_match: Option<String> = None;
+            let mut fallback: Option<String> = None;
             for entry in entries.flatten() {
-                let candidate = entry.path().join("bin").join("rustc");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let candidate = entry.path().join("bin").join(exe);
                 if candidate.is_file() {
-                    return Some(candidate.to_string_lossy().into_owned());
+                    let path_str = candidate.to_string_lossy().into_owned();
+                    if name.starts_with("stable") {
+                        stable_match = Some(path_str);
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(path_str);
+                    }
                 }
+            }
+            if let Some(p) = stable_match.or(fallback) {
+                return Some(p);
             }
         }
     }
     // plain PATH install (no rustup)
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            let p = std::path::Path::new(dir).join("rustc");
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join(exe);
             if p.is_file() {
                 return Some(p.to_string_lossy().into_owned());
             }
@@ -50,13 +66,41 @@ fn resolve_rustc() -> Option<String> {
     None
 }
 
+fn resolve_python() -> String {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python.exe", "python3.exe"]
+    } else {
+        &["python3", "python"]
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        for name in candidates {
+            for dir in std::env::split_paths(&path) {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    if cfg!(windows) {
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    }
+}
+
 static RUSTC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn rustc_bin() -> String {
     RUSTC
         .get_or_init(resolve_rustc)
         .clone()
         .unwrap_or_else(|| "rustc".to_string())
+}
+
+fn python_bin() -> String {
+    PYTHON.get_or_init(resolve_python).clone()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,10 +131,9 @@ const LANGS: &[LangDef] = &[
 ];
 
 pub fn language_for(path: &str) -> Option<&'static str> {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    if ext == path {
-        return None; // no extension
-    }
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let (_, raw_ext) = file_name.rsplit_once('.')?;
+    let ext = raw_ext.to_ascii_lowercase();
     LANGS.iter().find(|l| l.exts.contains(&ext.as_str())).map(|l| l.id)
 }
 
@@ -102,32 +145,56 @@ pub fn is_runnable(path: &str) -> bool {
     matches!(language_for(path), Some(id) if id != "html")
 }
 
-struct Capture {
-    code: Option<i32>,
-    timed_out: bool,
-    stdout: String,
-    stderr: String,
+pub(crate) struct Capture {
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
 }
 
-/// Spawn a child in its own process group, capture both streams capped at
-/// MAX_OUTPUT bytes, and SIGKILL the whole group on timeout.
-async fn spawn_capture(program: &str, args: &[String], cwd: &Path, timeout_ms: u64) -> Capture {
-    let path_env = std::env::var("PATH").unwrap_or_default();
+/// Spawn a child in its own process group, drain stdout and stderr
+/// concurrently (capped at MAX_OUTPUT bytes each to prevent pipe deadlocks
+/// and unbounded memory growth), and SIGKILL the whole group on timeout.
+pub(crate) async fn spawn_capture_with_env(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    inherit_env: bool,
+) -> Capture {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
-        .env_clear()
-        .env("PATH", path_env)
-        .env("HOME", cwd)
-        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if inherit_env {
+        cmd.env("CI", "1");
+    } else {
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        cmd.env_clear()
+            .env("PATH", path_env)
+            .env("HOME", cwd)
+            .env("PYTHONIOENCODING", "utf-8");
+        #[cfg(windows)]
+        {
+            for var in ["SystemRoot", "TEMP", "TMP", "USERPROFILE", "PATHEXT"] {
+                if let Some(v) = std::env::var_os(var) {
+                    cmd.env(var, v);
+                }
+            }
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
     let mut child = match cmd.spawn() {
@@ -155,56 +222,96 @@ async fn spawn_capture(program: &str, args: &[String], cwd: &Path, timeout_ms: u
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if sink.len() < MAX_OUTPUT {
-                        sink.extend_from_slice(&chunk[..n]);
+                        let keep = n.min(MAX_OUTPUT - sink.len());
+                        sink.extend_from_slice(&chunk[..keep]);
                     }
                 }
             }
         }
     }
 
-    let pid = child.id();
+    #[cfg(unix)]
+    struct PgidGuard(Option<i32>);
+
+    #[cfg(unix)]
+    impl Drop for PgidGuard {
+        fn drop(&mut self) {
+            if let Some(pgid) = self.0.take() {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let mut pgid_guard = PgidGuard(
+        child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|&p| p > 0),
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
         async {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            if let Some(p) = stdout_pipe {
-                read_capped(p, &mut out).await;
-            }
-            if let Some(p) = stderr_pipe {
-                read_capped(p, &mut err).await;
-            }
-            let status = child.wait().await;
-            (status, out, err)
+            let read_out = async {
+                if let Some(p) = stdout_pipe {
+                    read_capped(p, &mut out).await;
+                }
+            };
+            let read_err = async {
+                if let Some(p) = stderr_pipe {
+                    read_capped(p, &mut err).await;
+                }
+            };
+            tokio::join!(read_out, read_err);
+            child.wait().await
         },
     )
     .await;
 
     match result {
-        Ok((status, out, err)) => Capture {
-            code: match status {
-                Ok(s) => s.code(),
-                Err(_) => Some(-1),
-            },
-            timed_out: false,
-            stdout: String::from_utf8_lossy(&out).to_string(),
-            stderr: String::from_utf8_lossy(&err).to_string(),
-        },
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                pgid_guard.0 = None;
+            }
+            Capture {
+                code: match status {
+                    Ok(s) => s.code(),
+                    Err(_) => Some(-1),
+                },
+                timed_out: false,
+                stdout: String::from_utf8_lossy(&out).to_string(),
+                stderr: String::from_utf8_lossy(&err).to_string(),
+            }
+        }
         Err(_) => {
-            if let Some(pid) = pid {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid_guard.0.take() {
                 unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
+                    libc::kill(-pgid, libc::SIGKILL);
                 }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
             }
             let _ = child.wait().await;
             Capture {
                 code: None,
                 timed_out: true,
-                stdout: String::new(),
-                stderr: String::new(),
+                stdout: String::from_utf8_lossy(&out).to_string(),
+                stderr: String::from_utf8_lossy(&err).to_string(),
             }
         }
     }
+}
+
+async fn spawn_capture(program: &str, args: &[String], cwd: &Path, timeout_ms: u64) -> Capture {
+    spawn_capture_with_env(program, args, cwd, timeout_ms, false).await
 }
 
 fn cap(s: &str) -> String {
@@ -262,10 +369,11 @@ async fn run_code_inner(
     };
 
     let t0 = now_ms();
-    let file_name = entry
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let rel_entry = entry
+        .strip_prefix(dir)
+        .unwrap_or(&entry)
+        .to_string_lossy()
+        .into_owned();
 
     let res = match def.kind {
         Kind::Preview => {
@@ -293,13 +401,18 @@ async fn run_code_inner(
                 .skip(1)
                 .map(|s| s.to_string())
                 .collect();
-            args.push(file_name.clone());
-            spawn_capture(def.cmd[0], &args, dir, TIMEOUT_MS).await
+            args.push(rel_entry.clone());
+            let program = if language == "python" {
+                python_bin()
+            } else {
+                def.cmd[0].to_string()
+            };
+            spawn_capture(&program, &args, dir, TIMEOUT_MS).await
         }
         Kind::Compiled => {
-            let bin = "a.out";
+            let bin = if cfg!(windows) { "a.exe" } else { "a.out" };
             let mut compile_args: Vec<String> = def.cmd.iter().skip(1).map(|s| s.to_string()).collect();
-            compile_args.push(file_name.clone());
+            compile_args.push(rel_entry.clone());
             compile_args.push("-o".into());
             compile_args.push(bin.to_string());
             let compiler = if language == "rust" { rustc_bin() } else { def.cmd[0].to_string() };
@@ -315,7 +428,7 @@ async fn run_code_inner(
                     "exitCode": c1.code,
                     "timedOut": c1.timed_out,
                     "output": format!("compile error:\n{}", out.trim()),
-                    "durationMs": now_ms() - t0,
+                    "durationMs": now_ms().saturating_sub(t0),
                 });
             }
             spawn_capture(&dir.join(bin).to_string_lossy(), &[], dir, TIMEOUT_MS).await
@@ -339,42 +452,46 @@ async fn run_code_inner(
         } else {
             output
         },
-        "durationMs": now_ms() - t0,
+        "durationMs": now_ms().saturating_sub(t0),
     })
 }
 
 /// Syntax check ("Problems" panel). Never executes user code, 5s timeout.
 pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>) -> serde_json::Value {
     let language = match language_for(entry_path) {
-        Some(l) if l != "html" => l,
+        Some(l @ ("python" | "rust" | "javascript")) => l,
         _ => return json!({ "problems": [] }),
     };
     let content = files.get(entry_path).cloned().unwrap_or_default();
     let dir = std::env::temp_dir().join(format!("cs-check-{}", rand::thread_rng().gen::<u64>()));
     let _ = std::fs::create_dir_all(&dir);
-    let entry = match safe_join(&dir, entry_path) {
-        Some(p) => p,
-        None => return json!({ "problems": [] }),
-    };
-    if let Some(parent) = entry.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&entry, content);
-
-    let (program, args): (String, Vec<String>) = match language {
-        "python" => ("python3".to_string(), vec!["-I".into(), "-m".into(), "py_compile".into(), entry.display().to_string()]),
-        "rust" => (rustc_bin(), vec!["--edition=2021".into(), "--emit=metadata".into(), "--crate-type=lib".into(), entry.display().to_string()]),
-        _ => ("node".to_string(), vec!["--check".into(), entry.display().to_string()]),
-    };
-    let res = spawn_capture(&program, &args, &dir, 5_000).await;
-    let mut problems = Vec::new();
-    if res.code != Some(0) {
-        if let Some(problem) = parse_syntax_error(&res.stderr, entry_path, language) {
-            problems.push(problem);
+    let result = async {
+        let entry = match safe_join(&dir, entry_path) {
+            Some(p) => p,
+            None => return json!({ "problems": [] }),
+        };
+        if let Some(parent) = entry.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        let _ = std::fs::write(&entry, content);
+
+        let (program, args): (String, Vec<String>) = match language {
+            "python" => (python_bin(), vec!["-I".into(), "-m".into(), "py_compile".into(), entry.display().to_string()]),
+            "rust" => (rustc_bin(), vec!["--edition=2021".into(), "--emit=metadata".into(), "--crate-type=lib".into(), entry.display().to_string()]),
+            _ => ("node".to_string(), vec!["--check".into(), entry.display().to_string()]),
+        };
+        let res = spawn_capture(&program, &args, &dir, 5_000).await;
+        let mut problems = Vec::new();
+        if res.code != Some(0) {
+            if let Some(problem) = parse_syntax_error(&res.stderr, entry_path, language) {
+                problems.push(problem);
+            }
+        }
+        json!({ "problems": problems, "exitCode": res.code })
     }
+    .await;
     let _ = std::fs::remove_dir_all(&dir);
-    json!({ "problems": problems, "exitCode": res.code })
+    result
 }
 
 /// Parse a compiler/interpreter stderr dump into a single {path, line,
@@ -389,6 +506,15 @@ fn parse_syntax_error(stderr: &str, entry_path: &str, language: &str) -> Option<
             continue;
         }
         if line_no.is_none() {
+            // Python syntax/indentation errors: "Sorry: IndentationError: ... (file.py, line N)"
+            if let Some((_, after)) = l.split_once(", line ") {
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(num) = digits.parse::<u32>() {
+                    line_no = Some(num);
+                }
+            }
+        }
+        if line_no.is_none() {
             // forms: "path/file.py:3", "file.js:3", "file.rs:3:10: error: ..."
             if let Some((file_part, rest)) = split_after_file_token(l) {
                 let _ = file_part;
@@ -399,10 +525,12 @@ fn parse_syntax_error(stderr: &str, entry_path: &str, language: &str) -> Option<
             }
         }
         if message.is_none() {
-            let looks_error = (language == "rust" && l.contains("error:"))
+            let looks_error = (language == "rust"
+                && (l.contains("error:") || (l.starts_with("error[") && l.contains("]:"))))
                 || (language != "rust"
                     && (l.starts_with("Syntax")
                         || l.starts_with("Indentation")
+                        || l.starts_with("Sorry:")
                         || l.starts_with("Type")
                         || l.ends_with("Error")
                         || l.contains("Error:")
@@ -484,5 +612,38 @@ mod tests {
         assert_eq!(language_for("x.RS"), Some("rust"));
         assert_eq!(language_for("x.html"), Some("html"));
         assert_eq!(language_for("README"), None);
+        assert_eq!(language_for("PY"), None);
+        assert_eq!(language_for("JS"), None);
+        assert_eq!(language_for("RS"), None);
+        assert_eq!(language_for("dir.py/README"), None);
+    }
+
+    #[tokio::test]
+    async fn runs_file_in_subdirectory() {
+        let mut files = BTreeMap::new();
+        files.insert("src/hello.py".to_string(), "print('nested ok')".to_string());
+        let r = run_code("python", "src/hello.py", &files).await;
+        assert_eq!(r["ok"], true, "result: {}", r);
+        assert!(r["output"].as_str().unwrap().contains("nested ok"));
+    }
+
+    #[tokio::test]
+    async fn handles_heavy_stderr_without_deadlock() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "spam_err.py".to_string(),
+            "import sys\nsys.stderr.write('e' * 200000)\nsys.stdout.write('ok')\n".to_string(),
+        );
+        let r = run_code("python", "spam_err.py", &files).await;
+        assert_eq!(r["ok"], true, "result: {}", r);
+        assert_eq!(r["timedOut"], false);
+    }
+
+    #[tokio::test]
+    async fn check_syntax_skips_unsupported_languages() {
+        let mut files = BTreeMap::new();
+        files.insert("main.c".to_string(), "int main() { return 0; }".to_string());
+        let r = check_syntax("main.c", &files).await;
+        assert_eq!(r["problems"], json!([]));
     }
 }

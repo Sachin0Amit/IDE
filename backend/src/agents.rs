@@ -77,9 +77,11 @@ pub struct AgentShared {
     pub task: String,
     pub mode: String,
     pub speed: String,
+    pub created_ms: u64,
     pub state: Mutex<String>,
     pub error: Mutex<Option<String>>,
     pub alive: std::sync::atomic::AtomicBool,
+    pub abort: Mutex<Option<tokio::task::AbortHandle>>,
     pub aw: Arc<Awareness>,
     pub client_id: u64,
     pub provider: Mutex<Option<String>>,
@@ -117,22 +119,69 @@ pub struct SpawnOpts {
     pub speed: Option<String>,
 }
 
+const MAX_WORKING_AGENTS: usize = 16;
+const MAX_TOTAL_AGENTS: usize = 20;
+
+fn prune_agents(room: &Arc<Room>, exclude_id: Option<&str>) {
+    let removed_shared = {
+        let mut agents = room.agents.lock().unwrap();
+        if agents.len() <= MAX_TOTAL_AGENTS {
+            return;
+        }
+        let mut removable: Vec<(u64, String, Arc<AgentShared>)> = agents
+            .iter()
+            .filter(|(id, a)| {
+                Some(id.as_str()) != exclude_id && {
+                    let st = a.state.lock().unwrap();
+                    matches!(st.as_str(), "done" | "error" | "stopped")
+                }
+            })
+            .map(|(id, a)| (a.created_ms, id.clone(), a.clone()))
+            .collect();
+        removable.sort_by_key(|(ts, _, _)| *ts);
+        let mut out = Vec::new();
+        for (_, id, shared) in removable {
+            if agents.len() <= MAX_TOTAL_AGENTS {
+                break;
+            }
+            agents.remove(&id);
+            out.push(shared);
+        }
+        out
+    };
+    for shared in removed_shared {
+        destroy_shared(room, &shared);
+    }
+}
+
 /// Spawn an agent peer and kick off its turn. Returns the roster summary
 /// used by the HTTP response.
-pub fn spawn_agent(room: &Arc<Room>, hub: &Arc<AiHub>, opts: SpawnOpts) -> Value {
-    let agents_len = room.agents.lock().unwrap().len();
-    let id = format!(
-        "agent-{}-{}",
-        to_base36(now_ms()),
-        rand_frag(3)
-    );
+pub fn spawn_agent(room: &Arc<Room>, hub: &Arc<AiHub>, opts: SpawnOpts) -> Result<Value, String> {
+    prune_agents(room, None);
+    let agents_len = {
+        let agents = room.agents.lock().unwrap();
+        let working_count = agents
+            .values()
+            .filter(|a| {
+                let st = a.state.lock().unwrap();
+                matches!(st.as_str(), "queued" | "working")
+            })
+            .count();
+        if working_count >= MAX_WORKING_AGENTS {
+            return Err(format!("too many active agents (max {})", MAX_WORKING_AGENTS));
+        }
+        agents.len()
+    };
+    let id = format!("agent-{}-{}", to_base36(now_ms()), rand_frag(3));
     let name = opts
         .name
-        .filter(|n| !n.trim().is_empty())
+        .map(|n| truncate_chars(n.trim(), 24))
+        .filter(|n| !n.is_empty())
         .unwrap_or_else(|| AGENT_NAMES[agents_len % AGENT_NAMES.len()].to_string());
     let color = opts
         .color
-        .filter(|c| !c.trim().is_empty())
+        .map(|c| c.trim().to_string())
+        .filter(|c| is_valid_hex_color(c))
         .unwrap_or_else(|| AGENT_COLORS[agents_len % AGENT_COLORS.len()].to_string());
     let mode = if opts.mode == "ask" { "ask" } else { "agent" }.to_string();
     let speed = match opts.speed.as_deref() {
@@ -159,22 +208,38 @@ pub fn spawn_agent(room: &Arc<Room>, hub: &Arc<AiHub>, opts: SpawnOpts) -> Value
         task: opts.task,
         mode,
         speed,
+        created_ms: now_ms(),
         state: Mutex::new("queued".into()),
         error: Mutex::new(None),
         alive: std::sync::atomic::AtomicBool::new(true),
+        abort: Mutex::new(None),
         aw,
         client_id,
         provider: Mutex::new(opts.provider.filter(|p| !p.is_empty())),
         model: opts.model.filter(|m| !m.is_empty()),
     });
 
-    room.agents.lock().unwrap().insert(id.clone(), shared.clone());
+    {
+        let mut agents = room.agents.lock().unwrap();
+        let working_count = agents
+            .values()
+            .filter(|a| {
+                let st = a.state.lock().unwrap();
+                matches!(st.as_str(), "queued" | "working")
+            })
+            .count();
+        if working_count >= MAX_WORKING_AGENTS {
+            return Err(format!("too many active agents (max {})", MAX_WORKING_AGENTS));
+        }
+        agents.insert(id.clone(), shared.clone());
+    }
+    prune_agents(room, Some(&id));
     room.send_presence();
 
     let ctx_room = room.clone();
     let ctx_hub = hub.clone();
     let ctx_shared = shared.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let ctx = AgentCtx {
             room: ctx_room,
             hub: ctx_hub,
@@ -182,8 +247,9 @@ pub fn spawn_agent(room: &Arc<Room>, hub: &Arc<AiHub>, opts: SpawnOpts) -> Value
         };
         ctx.run().await;
     });
+    *shared.abort.lock().unwrap() = Some(handle.abort_handle());
 
-    json!({ "id": id, "name": name, "color": color })
+    Ok(json!({ "id": id, "name": name, "color": color }))
 }
 
 pub fn stop_agent(room: &Arc<Room>, id: &str) -> bool {
@@ -191,6 +257,7 @@ pub fn stop_agent(room: &Arc<Room>, id: &str) -> bool {
     match shared {
         Some(shared) => {
             destroy_shared(room, &shared);
+            room.on_agent_finished();
             true
         }
         None => false,
@@ -205,10 +272,16 @@ pub fn stop_all_agents(room: &Arc<Room>) {
     for shared in all {
         destroy_shared(room, &shared);
     }
+    room.on_agent_finished();
 }
 
 fn destroy_shared(room: &Arc<Room>, shared: &Arc<AgentShared>) {
     shared.alive.store(false, Ordering::SeqCst);
+    shared.set_state("stopped");
+    if let Some(handle) = shared.abort.lock().unwrap().take() {
+        handle.abort();
+    }
+    room.cancel_approvals_for_agent(&shared.id);
     room.remove_peer_awareness(&shared.aw, shared.client_id);
 }
 
@@ -231,31 +304,40 @@ fn seed_doc_from_room(room: &Arc<Room>, aw: &Awareness) {
 
 /// Balanced-brace JSON extractor (models sometimes append commentary).
 pub fn parse_json_obj(raw: &str) -> Option<Value> {
-    let start = raw.find('{')?;
     let bytes = raw.as_bytes();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    for i in start..raw.len() {
-        let c = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
+    let mut search_from = 0;
+    while let Some(rel) = raw[search_from..].find('{') {
+        let start = search_from + rel;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for i in start..raw.len() {
+            let c = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
             } else if c == b'"' {
-                in_str = false;
-            }
-        } else if c == b'"' {
-            in_str = true;
-        } else if c == b'{' {
-            depth += 1;
-        } else if c == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return serde_json::from_str(&raw[start..=i]).ok();
+                in_str = true;
+            } else if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw[start..=i]) {
+                        if v.is_object() {
+                            return Some(v);
+                        }
+                    }
+                    break;
+                }
             }
         }
+        search_from = start + 1;
     }
     None
 }
@@ -332,6 +414,9 @@ impl AgentCtx {
             .room
             .request_approval(&self.a.id, &self.a.name, &self.a.color, action)
             .await;
+        if !self.a.alive() {
+            return Err("agent stopped".into());
+        }
         if !ok {
             return Err("action denied by user".into());
         }
@@ -339,6 +424,9 @@ impl AgentCtx {
     }
 
     fn set_cursor(&self, file: &str, index: u32) {
+        if !self.a.alive() {
+            return;
+        }
         let pos = cursor_json(&self.a.aw, file, index);
         aw_set_field(&self.a.aw, "file", json!(file));
         aw_set_field(&self.a.aw, "cursor", json!({ "anchor": pos, "head": pos }));
@@ -370,6 +458,9 @@ impl AgentCtx {
             .hub
             .chat_with_fallback(preferred.as_deref(), messages, self.a.model.as_deref())
             .await?;
+        if !self.a.alive() {
+            return Err("agent stopped".into());
+        }
         if preferred.as_deref() != Some(provider.as_str()) {
             self.status(&format!("routed to {}", provider));
             *self.a.provider.lock().unwrap() = Some(provider);
@@ -446,6 +537,9 @@ impl AgentCtx {
                     break;
                 }
                 let raw = self.chat(&json!(conversation)).await?;
+                if !self.a.alive() {
+                    break;
+                }
                 let parsed = match parse_json_obj(&raw) {
                     Some(p) => p,
                     None => {
@@ -456,6 +550,10 @@ impl AgentCtx {
                 };
                 if let Some(say) = parsed.get("say").and_then(|s| s.as_str()) {
                     self.say(say);
+                }
+                // Hard-enforce read-only Ask mode regardless of model output.
+                if self.a.mode == "ask" {
+                    break;
                 }
                 let actions: Vec<Value> = parsed
                     .get("actions")
@@ -478,9 +576,20 @@ impl AgentCtx {
                     self.status(&format!("{} {}", tool, path).trim().to_string());
                     let r = match self.run_action(a).await {
                         Ok(v) => v,
-                        Err(e) => json!({ "tool": tool, "path": path, "error": e }),
+                        Err(e) => {
+                            if !self.a.alive() {
+                                break;
+                            }
+                            json!({ "tool": tool, "path": path, "error": e })
+                        }
                     };
                     results.push(r);
+                    if !self.a.alive() {
+                        break;
+                    }
+                }
+                if !self.a.alive() {
+                    break;
                 }
                 let needs_follow_up = results.iter().any(|r| {
                     r.get("error").is_some_and(|e| !e.is_null())
@@ -490,6 +599,7 @@ impl AgentCtx {
                     break;
                 }
                 let pretty = serde_json::to_string_pretty(&json!(results)).unwrap_or_default();
+                conversation.push(json!({ "role": "assistant", "content": raw }));
                 conversation.push(json!({
                     "role": "user",
                     "content": format!(
@@ -504,19 +614,34 @@ impl AgentCtx {
 
         match outcome {
             Ok(()) => {
-                self.a.set_state("done");
-                self.action("turn-end", "", json!({ "label": "done" }));
+                if !self.a.alive() {
+                    self.a.set_state("stopped");
+                    self.action("turn-end", "", json!({ "label": "stopped" }));
+                } else {
+                    self.a.set_state("done");
+                    self.action("turn-end", "", json!({ "label": "done" }));
+                }
             }
             Err(e) => {
-                self.a.set_state("error");
-                *self.a.error.lock().unwrap() = Some(e.clone());
-                self.say(&format!("I hit a problem: {}", e));
-                self.action("turn-error", "", json!({ "label": e }));
+                if !self.a.alive() {
+                    self.a.set_state("stopped");
+                    self.action("turn-end", "", json!({ "label": "stopped" }));
+                } else {
+                    self.a.set_state("error");
+                    *self.a.error.lock().unwrap() = Some(e.clone());
+                    self.say(&format!("I hit a problem: {}", e));
+                    self.action("turn-error", "", json!({ "label": e }));
+                }
             }
         }
 
         let final_state = self.a.state.lock().unwrap().clone();
-        self.status(if final_state == "error" { "failed" } else { "done" });
+        self.status(match final_state.as_str() {
+            "error" => "failed",
+            "stopped" => "stopped",
+            _ => "done",
+        });
+        prune_agents(&self.room, Some(&self.a.id));
         self.room.on_agent_finished();
     }
 
@@ -530,7 +655,7 @@ impl AgentCtx {
             text.get_string(&txn)
         };
         if existing == content {
-            self.set_cursor(path, content.chars().count() as u32);
+            self.set_cursor(path, content.len() as u32);
             return;
         }
         // clear the file in one transaction
@@ -545,26 +670,42 @@ impl AgentCtx {
             "fast" => (160usize, 4u64),
             _ => (48usize, 22u64),
         };
-        let chars: Vec<char> = content.chars().collect();
+        // Step along valid UTF-8 char boundaries and track byte offsets (`yrs` OffsetKind::Bytes).
         let mut pos = 0usize;
-        let mut i = 0usize;
-        while i < chars.len() {
+        let mut iter = content.char_indices().peekable();
+        while iter.peek().is_some() {
             if !self.a.alive() {
                 return;
             }
-            let end = (i + chunk_size).min(chars.len());
-            let chunk: String = chars[i..end].iter().collect();
+            let start = iter.peek().map(|&(i, _)| i).unwrap_or(content.len());
+            let mut end = content.len();
+            for _ in 0..chunk_size {
+                if iter.next().is_none() {
+                    break;
+                }
+                if let Some(&(next_i, _)) = iter.peek() {
+                    end = next_i;
+                } else {
+                    end = content.len();
+                }
+            }
+            let chunk = &content[start..end];
+            let byte_pos = pos;
             self.agent_txn(path, |text, txn| {
-                text.insert(txn, pos as u32, &chunk);
+                text.insert(txn, byte_pos as u32, chunk);
             });
-            pos = end;
+            pos += chunk.len();
             self.set_cursor(path, pos as u32);
-            i = end;
-            if i < chars.len() {
+            if iter.peek().is_some() {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if !self.a.alive() {
+                    return;
+                }
             }
         }
-        self.set_cursor(path, pos as u32);
+        if self.a.alive() {
+            self.set_cursor(path, pos as u32);
+        }
     }
 
     /// Run a transaction on this agent's own doc and push the resulting
@@ -588,47 +729,52 @@ impl AgentCtx {
 
     async fn run_shell(&self, cmd: &str) -> Value {
         let dir = self.room.workspace_dir();
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        for (k, v) in std::env::vars() {
-            command.env(k, v);
+        #[cfg(windows)]
+        let (shell, args) = ("cmd", vec!["/C".to_string(), cmd.to_string()]);
+        #[cfg(not(windows))]
+        let (shell, args) = ("/bin/sh", vec!["-c".to_string(), cmd.to_string()]);
+        let res = crate::runner::spawn_capture_with_env(shell, &args, &dir, 15_000, false).await;
+        if res.timed_out {
+            return json!({ "ok": false, "output": "command timed out after 15000ms" });
         }
-        command.env("CI", "1");
-        let result = tokio::time::timeout(
-            Duration::from_millis(15_000),
-            command.output(),
-        )
-        .await;
-        match result {
-            Ok(Ok(output)) => {
-                let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
-                combined.push_str(&String::from_utf8_lossy(&output.stderr));
-                json!({
-                    "ok": output.status.success(),
-                    "output": truncate_chars(combined.trim(), 512 * 1024),
-                })
-            }
-            Ok(Err(e)) => json!({ "ok": false, "output": format!("command failed: {}", e) }),
-            Err(_) => json!({ "ok": false, "output": "command timed out after 15000ms" }),
-        }
+        let mut combined = res.stdout;
+        combined.push_str(&res.stderr);
+        json!({
+            "ok": res.code == Some(0),
+            "output": combined.trim(),
+        })
     }
 
     // ---------- tools ----------
 
     async fn run_action(&self, a: &Value) -> Result<Value, String> {
         let tool = a.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        if self.a.mode == "ask" {
+            return Ok(json!({ "tool": tool, "error": "ask mode is read-only" }));
+        }
+        if !self.a.alive() {
+            return Err("agent stopped".into());
+        }
         let p = a
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim_start_matches('/')
             .to_string();
-        if p.contains("..") {
+        let needs_path = matches!(
+            tool.as_str(),
+            "write_file"
+                | "create_file"
+                | "edit_file"
+                | "delete_file"
+                | "read_file"
+                | "run_file"
+                | "open_file"
+                | "set_cursor"
+                | "insert_at_cursor"
+                | "annotate"
+        );
+        if (needs_path && !is_valid_rel_path(&p)) || (!p.is_empty() && !is_valid_rel_path(&p)) {
             return Ok(json!({ "tool": tool, "path": p, "error": "invalid path" }));
         }
 
@@ -645,6 +791,9 @@ impl AgentCtx {
                 }
                 self.sync_from_room();
                 self.type_write(&p, content).await;
+                if !self.a.alive() {
+                    return Err("agent stopped".into());
+                }
                 self.action("write_file", &p, json!({ "bytes": content.chars().count() }));
                 Ok(json!({
                     "tool": tool, "path": p, "ok": true,
@@ -656,6 +805,9 @@ impl AgentCtx {
                 let replace = a.get("replace").and_then(|r| r.as_str()).unwrap_or("");
                 if find.is_empty() {
                     return Ok(json!({ "tool": tool, "path": p, "error": "empty find string" }));
+                }
+                if !self.room.file_paths().contains(&p) {
+                    return Ok(json!({ "tool": tool, "path": p, "error": "file not found" }));
                 }
                 self.sync_from_room();
                 let current = {
@@ -670,13 +822,13 @@ impl AgentCtx {
                         return Ok(json!({ "tool": tool, "path": p, "error": format!("find string not found in {}", p) }));
                     }
                 };
-                let idx_chars = current[..idx].chars().count();
+                // `yrs` defaults to OffsetKind::Bytes, matching Rust &str byte indexes.
                 let self_ref = self;
                 self_ref.agent_txn(&p, |text, txn| {
-                    text.remove_range(txn, idx_chars as u32, find.chars().count() as u32);
-                    text.insert(txn, idx_chars as u32, replace);
+                    text.remove_range(txn, idx as u32, find.len() as u32);
+                    text.insert(txn, idx as u32, replace);
                 });
-                self.set_cursor(&p, (idx_chars + replace.chars().count()) as u32);
+                self.set_cursor(&p, (idx + replace.len()) as u32);
                 let line = current[..idx].split('\n').count();
                 self.action("edit_file", &p, json!({ "line": line }));
                 Ok(json!({ "tool": tool, "path": p, "ok": true }))
@@ -692,9 +844,14 @@ impl AgentCtx {
                 Ok(json!({
                     "tool": tool, "path": p, "ok": true,
                     "content": truncate_chars(&self.room.file_text(&p), MAX_FILE_CHARS),
+                    "followUp": true,
                 }))
             }
-            "list_files" => Ok(json!({ "tool": tool, "path": p, "ok": true, "files": self.room.file_paths() })),
+            "list_files" => Ok(json!({
+                "tool": tool, "path": p, "ok": true,
+                "files": self.room.file_paths(),
+                "followUp": true,
+            })),
             "run_file" => {
                 let language = match language_for(&p) {
                     Some(l) if l != "html" => l.to_string(),
@@ -708,6 +865,9 @@ impl AgentCtx {
                 self.status(&format!("running {}", p));
                 let snapshot = self.room.files_snapshot();
                 let r = run_code(&language, &p, &snapshot).await;
+                if !self.a.alive() {
+                    return Err("agent stopped".into());
+                }
                 let exec = self.room.broadcast_exec("ai", &p, &r);
                 self.room.broadcast_json(&exec, None);
                 self.action(
@@ -734,8 +894,11 @@ impl AgentCtx {
                     return Ok(json!({ "tool": tool, "error": "empty command" }));
                 }
                 self.approve(json!({ "kind": "run_command", "cmd": cmd })).await?;
-                self.status(&format!("$ {}", &cmd[..cmd.len().min(40)]));
+                self.status(&format!("$ {}", truncate_chars(&cmd, 40)));
                 let r = self.run_shell(&cmd).await;
+                if !self.a.alive() {
+                    return Err("agent stopped".into());
+                }
                 let bytes = r.get("output").and_then(|o| o.as_str()).unwrap_or("").len();
                 self.action("run_command", "", json!({ "label": truncate_chars(&cmd, 60), "bytes": bytes }));
                 let output = r.get("output").and_then(|o| o.as_str()).unwrap_or("").to_string();
@@ -748,6 +911,15 @@ impl AgentCtx {
             }
             "local_exec" => {
                 let cmd = cmd_of(a);
+                if cmd.trim().is_empty() {
+                    return Ok(json!({ "tool": tool, "error": "empty command" }));
+                }
+                if !self.room.bridge_connected() {
+                    return Ok(json!({
+                        "tool": tool,
+                        "error": "no local bridge connected — run `npm run bridge` on your machine",
+                    }));
+                }
                 self.approve(json!({ "kind": "local_exec", "cmd": cmd })).await?;
                 if !self.room.bridge_connected() {
                     return Ok(json!({
@@ -763,26 +935,33 @@ impl AgentCtx {
                     "args": { "cmd": cmd, "cwd": cwd },
                 }));
                 if let Err(e) = sent {
+                    self.room.take_bridge_pending(&id);
                     return Ok(json!({ "tool": tool, "error": e }));
                 }
                 let reply = tokio::time::timeout(Duration::from_secs(30), rx).await;
+                if !self.a.alive() {
+                    self.room.take_bridge_pending(&id);
+                    return Err("agent stopped".into());
+                }
                 let result = match reply {
                     Ok(Ok(v)) => v,
                     Ok(Err(_)) => json!({ "ok": false, "output": "", "error": "local bridge disconnected" }),
-                    Err(_) => json!({ "ok": false, "output": "", "error": "local bridge timed out" }),
+                    Err(_) => {
+                        self.room.take_bridge_pending(&id);
+                        json!({ "ok": false, "output": "", "error": "local bridge timed out" })
+                    }
                 };
-                if let Some(bid) = a.get("cmd").or_else(|| a.get("command")) {
-                    let _ = bid;
-                }
                 self.action("local_exec", "", json!({ "label": truncate_chars(&cmd, 60) }));
                 Ok(json!({
                     "tool": tool,
                     "ok": result.get("ok").cloned().unwrap_or(json!(false)),
                     "output": truncate_chars(result.get("output").and_then(|o| o.as_str()).unwrap_or(""), 1500),
+                    "error": result.get("error").cloned().unwrap_or(Value::Null),
                     "followUp": true,
                 }))
             }
             "open_file" => {
+                self.sync_from_room();
                 if !self.room.file_paths().contains(&p) {
                     return Ok(json!({ "tool": tool, "path": p, "error": "file not found" }));
                 }
@@ -795,6 +974,10 @@ impl AgentCtx {
                 Ok(json!({ "tool": tool, "path": p, "ok": true }))
             }
             "set_cursor" => {
+                self.sync_from_room();
+                if !self.room.file_paths().contains(&p) {
+                    return Ok(json!({ "tool": tool, "path": p, "error": "file not found" }));
+                }
                 let line = a.get("line").and_then(|l| l.as_u64()).unwrap_or(1).max(1);
                 let text = self.room.file_text(&p);
                 let idx = offset_of_line(&text, line as u32);
@@ -804,24 +987,29 @@ impl AgentCtx {
             }
             "insert_at_cursor" => {
                 self.sync_from_room();
-                let at = {
+                if !self.room.file_paths().contains(&p) {
+                    return Ok(json!({ "tool": tool, "path": p, "error": "file not found" }));
+                }
+                let (at, line) = {
                     let adoc = self.a.aw.doc();
                     let text = adoc.get_or_insert_text(format!("file:{}", p));
                     let txn = adoc.transact();
-                    let len = text.len(&txn);
-                    a.get("index").and_then(|i| i.as_u64()).unwrap_or(0).min(len as u64) as u32
+                    let current = text.get_string(&txn);
+                    let raw_idx = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    let safe_idx = floor_char_boundary(&current, raw_idx);
+                    let ln = current[..safe_idx].split('\n').count();
+                    (safe_idx as u32, ln)
                 };
                 let text = a.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 let at_copy = at;
-                let text_len = text.chars().count();
                 self.agent_txn(&p, |text_ref, txn| {
                     text_ref.insert(txn, at_copy, text);
                 });
-                self.set_cursor(&p, at + text_len as u32);
-                self.action("edit_file", &p, json!({ "line": at }));
+                self.set_cursor(&p, at + text.len() as u32);
+                self.action("edit_file", &p, json!({ "line": line }));
                 Ok(json!({
                     "tool": tool, "path": p, "ok": true,
-                    "bytes": text_len, "followUp": true,
+                    "bytes": text.chars().count(), "followUp": true,
                 }))
             }
             "terminal" => {
@@ -830,8 +1018,11 @@ impl AgentCtx {
                     return Ok(json!({ "tool": tool, "error": "empty command" }));
                 }
                 self.approve(json!({ "kind": "terminal", "cmd": cmd })).await?;
-                self.status(&format!("$ {}", &cmd[..cmd.len().min(40)]));
+                self.status(&format!("$ {}", truncate_chars(&cmd, 40)));
                 let r = self.run_shell(&cmd).await;
+                if !self.a.alive() {
+                    return Err("agent stopped".into());
+                }
                 let output = r.get("output").and_then(|o| o.as_str()).unwrap_or("");
                 self.ide("terminal", json!({ "cmd": cmd, "output": truncate_chars(output, 4000) }));
                 self.action("run_command", "", json!({ "label": truncate_chars(&cmd, 60) }));
@@ -848,6 +1039,10 @@ impl AgentCtx {
                 Ok(json!({ "tool": tool, "ok": true }))
             }
             "annotate" => {
+                self.sync_from_room();
+                if !self.room.file_paths().contains(&p) {
+                    return Ok(json!({ "tool": tool, "path": p, "error": "file not found" }));
+                }
                 let line = a.get("line").and_then(|l| l.as_u64()).unwrap_or(1).max(1);
                 let text = truncate_chars(a.get("text").and_then(|t| t.as_str()).unwrap_or(""), 240);
                 self.room.annotate(&self.a.id, &self.a.name, &self.a.color, &p, line, &text);
@@ -884,21 +1079,48 @@ impl AgentCtx {
                 if query.is_empty() {
                     return Ok(json!({ "tool": tool, "error": "empty query" }));
                 }
+                let existing_files = self.room.file_paths();
                 let files: Vec<String> = match a.get("path").and_then(|p| p.as_str()) {
-                    Some(path) => vec![path.to_string()],
-                    None => self.room.file_paths(),
+                    Some(path) => {
+                        let clean = path.trim_start_matches('/').to_string();
+                        if !is_valid_rel_path(&clean) || !existing_files.contains(&clean) {
+                            return Ok(json!({ "tool": tool, "path": clean, "error": "file not found" }));
+                        }
+                        vec![clean]
+                    }
+                    None => existing_files,
                 };
                 let mut changed = 0;
                 for f in files {
-                    let cur = self.room.file_text(&f);
+                    self.sync_from_room();
+                    let cur = {
+                        let adoc = self.a.aw.doc();
+                        let text = adoc.get_or_insert_text(format!("file:{}", f));
+                        let txn = adoc.transact();
+                        text.get_string(&txn)
+                    };
                     if !cur.contains(query) {
                         continue;
                     }
-                    self.sync_from_room();
+                    let matches = cur.matches(query).count();
+                    let delta_per_match = replace.len() as isize - query.len() as isize;
+                    let est_bytes = (cur.len() as isize)
+                        .saturating_add((matches as isize).saturating_mul(delta_per_match));
+                    if est_bytes > 65_536 {
+                        return Ok(json!({
+                            "tool": tool, "path": f,
+                            "error": "result too large (max 20k chars / 64 KiB)",
+                        }));
+                    }
                     let next = cur.replace(query, replace);
+                    if next.chars().count() > 20_000 || next.len() > 65_536 {
+                        return Ok(json!({
+                            "tool": tool, "path": f,
+                            "error": "result too large (max 20k chars / 64 KiB)",
+                        }));
+                    }
                     let next_copy = next;
-                    let _self = &self;
-                    _self.agent_txn(&f, |text, txn| {
+                    self.agent_txn(&f, |text, txn| {
                         let len = text.len(&*txn);
                         if len > 0 {
                             text.remove_range(txn, 0, len);
@@ -957,6 +1179,7 @@ Reply with ONLY a JSON object — no markdown, no code fences:
 
 /// The gold "AI Agent" peer: Z.AI only, edits the room doc directly.
 pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String, mode: String) -> Result<(), String> {
+    let _legacy_guard = room.legacy_lock.lock().await;
     let files = room.file_paths();
     let active = {
         let last = room.last_active_file.lock().unwrap().clone();
@@ -985,7 +1208,7 @@ pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String
 
     let system = if mode == "ask" { LEGACY_ASK_PROMPT } else { LEGACY_SYSTEM_PROMPT };
     let mut conversation: Vec<Value> = vec![
-        json!({ "role": "assistant", "content": system }),
+        json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": legacy_build_prompt(&room, &message, &history) }),
     ];
 
@@ -1007,6 +1230,10 @@ pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String
         };
         if let Some(say) = parsed.get("say").and_then(|s| s.as_str()) {
             legacy_say(&room, say);
+        }
+        // Hard-enforce read-only Ask mode regardless of model output.
+        if mode == "ask" {
+            break;
         }
         let actions: Vec<Value> = parsed
             .get("actions")
@@ -1034,6 +1261,7 @@ pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String
             break;
         }
         let pretty = serde_json::to_string_pretty(&json!(results)).unwrap_or_default();
+        conversation.push(json!({ "role": "assistant", "content": raw }));
         conversation.push(json!({
             "role": "user",
             "content": format!(
@@ -1099,7 +1327,7 @@ async fn legacy_run_action(room: &Arc<Room>, action: &Value) -> Result<Value, St
         .unwrap_or("")
         .trim_start_matches('/')
         .to_string();
-    if p.is_empty() || p.contains("..") {
+    if !is_valid_rel_path(&p) {
         return Ok(json!({ "tool": tool, "path": p, "error": "invalid path" }));
     }
 
@@ -1109,7 +1337,9 @@ async fn legacy_run_action(room: &Arc<Room>, action: &Value) -> Result<Value, St
             if content.chars().count() > 20000 {
                 return Ok(json!({ "tool": tool, "path": p, "error": "content too large (max 20k chars)" }));
             }
-            legacy_type_write(room, &p, content).await;
+            if let Err(e) = legacy_type_write(room, &p, content).await {
+                return Ok(json!({ "tool": tool, "path": p, "error": e }));
+            }
             room.append_log(json!({ "type": "ai-action", "actor": "ai", "tool": "write_file", "path": p }));
             legacy_action(room, "write_file", &p, json!({ "bytes": content.chars().count() }));
             Ok(json!({ "tool": tool, "path": p, "ok": true, "bytes": content.chars().count(), "followUp": true }))
@@ -1125,15 +1355,14 @@ async fn legacy_run_action(room: &Arc<Room>, action: &Value) -> Result<Value, St
                 Some(i) => i,
                 None => return Ok(json!({ "tool": tool, "path": p, "error": format!("find string not found in {}", p) })),
             };
-            let idx_chars = current[..idx].chars().count();
             let replace_copy = replace.to_string();
-            let find_chars = find.chars().count() as u32;
-            room.mutate_local("user", |txn| {
+            let find_bytes = find.len() as u32;
+            room.mutate_local("ai", |txn| {
                 let text = txn.get_or_insert_text(format!("file:{}", p));
-                text.remove_range(txn, idx_chars as u32, find_chars);
-                text.insert(txn, idx_chars as u32, &replace_copy);
+                text.remove_range(txn, idx as u32, find_bytes);
+                text.insert(txn, idx as u32, &replace_copy);
             });
-            room.set_ai_cursor(&p, (idx_chars + replace.chars().count()) as u32);
+            room.set_ai_cursor(&p, (idx + replace.len()) as u32);
             room.append_log(json!({ "type": "ai-action", "actor": "ai", "tool": "edit_file", "path": p }));
             legacy_action(room, "edit_file", &p, json!({
                 "line": current[..idx].split('\n').count(),
@@ -1173,51 +1402,65 @@ async fn legacy_run_action(room: &Arc<Room>, action: &Value) -> Result<Value, St
         "read_file" => Ok(json!({
             "tool": tool, "path": p, "ok": true,
             "content": truncate_chars(&room.file_text(&p), MAX_FILE_CHARS),
+            "followUp": true,
         })),
         other => Ok(json!({ "tool": other, "path": p, "error": format!("unknown tool: {}", other) })),
     }
 }
 
 /// Progressive write into the room doc so humans can watch the AI type.
-async fn legacy_type_write(room: &Arc<Room>, p: &str, content: &str) {
+async fn legacy_type_write(room: &Arc<Room>, p: &str, content: &str) -> Result<(), String> {
     if !room.file_paths().contains(&p.to_string()) {
-        let _ = room.create_file(p);
+        room.create_file(p)?;
     }
     let existing = room.file_text(p);
     if existing == content {
-        room.set_ai_cursor(p, content.chars().count() as u32);
-        return;
+        room.set_ai_cursor(p, content.len() as u32);
+        return Ok(());
     }
-    room.mutate_local("user", |txn| {
+    room.mutate_local("ai", |txn| {
         let text = txn.get_or_insert_text(format!("file:{}", p));
         let len = text.len(&*txn);
         if len > 0 {
             text.remove_range(txn, 0, len);
         }
     });
-    let chars: Vec<char> = content.chars().collect();
-    let chunk = 48usize;
+    let chunk_size = 48usize;
     let mut pos = 0usize;
-    let mut i = 0usize;
     let mut counter = 0usize;
-    while i < chars.len() {
-        let end = (i + chunk).min(chars.len());
-        let piece: String = chars[i..end].iter().collect();
+    let mut iter = content.char_indices().peekable();
+    while iter.peek().is_some() {
+        if !room.file_paths().contains(&p.to_string()) {
+            return Err("file removed during write".into());
+        }
+        let start = iter.peek().map(|&(i, _)| i).unwrap_or(content.len());
+        let mut end = content.len();
+        for _ in 0..chunk_size {
+            if iter.next().is_none() {
+                break;
+            }
+            if let Some(&(next_i, _)) = iter.peek() {
+                end = next_i;
+            } else {
+                end = content.len();
+            }
+        }
+        let piece = &content[start..end];
         let pos_copy = pos;
-        room.mutate_local("user", |txn| {
-            txn.get_or_insert_text(format!("file:{}", p)).insert(txn, pos_copy as u32, &piece);
+        room.mutate_local("ai", |txn| {
+            txn.get_or_insert_text(format!("file:{}", p)).insert(txn, pos_copy as u32, piece);
         });
-        pos = end;
+        pos += piece.len();
         counter += 1;
         if counter % 4 == 0 {
             room.set_ai_cursor(p, pos as u32);
         }
-        i = end;
-        if i < chars.len() {
+        if iter.peek().is_some() {
             tokio::time::sleep(Duration::from_millis(35)).await;
         }
     }
     room.set_ai_cursor(p, pos as u32);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1232,6 +1475,9 @@ mod tests {
         // nested braces inside strings must not confuse the scanner
         let v = parse_json_obj(r#"{"say":"a {b} c","actions":[]}"#).unwrap();
         assert_eq!(v["say"], "a {b} c");
+        // invalid earlier brace pair must fall through to later valid JSON
+        let v = parse_json_obj(r#"note {not json} then {"say":"ok","actions":[]}"#).unwrap();
+        assert_eq!(v["say"], "ok");
     }
 
     #[test]

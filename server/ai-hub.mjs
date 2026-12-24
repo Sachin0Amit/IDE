@@ -9,9 +9,35 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+const BASE_DATA_DIR = process.env.CS_DATA_DIR
+  ? path.resolve(process.env.CS_DATA_DIR)
+  : path.join(process.env.CS_ROOT ? path.resolve(process.env.CS_ROOT) : process.cwd(), 'data');
+const DATA_DIR = BASE_DATA_DIR;
 const CONFIG_PATH = path.join(DATA_DIR, 'ai-config.json');
+const PATCH_KEYS = new Set(['apiKey', 'baseUrl', 'model', 'enabled']);
+
+function maskKey(key) {
+  if (!key) return '';
+  if (key.length <= 5) return '…';
+  return `${key.slice(0, 3)}…${key.slice(-2)}`;
+}
+
+function normalizeBaseUrl(url) {
+  return String(url || '').trim().replace(/\/+$/, '');
+}
+
+function validateBaseUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let parsed;
+  try { parsed = new URL(trimmed); } catch { throw new Error('invalid baseUrl'); }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('baseUrl must use http: or https:');
+  }
+  return trimmed;
+}
 
 export const PROVIDERS = {
   openai: {
@@ -21,6 +47,7 @@ export const PROVIDERS = {
     baseUrl: 'https://api.openai.com/v1',
     models: ['gpt-4.1-mini', 'gpt-4o-mini', 'gpt-4o', 'gpt-4.1'],
     keyHint: 'OPENAI_API_KEY',
+    envVar: 'OPENAI_API_KEY',
   },
   anthropic: {
     id: 'anthropic',
@@ -29,6 +56,7 @@ export const PROVIDERS = {
     baseUrl: 'https://api.anthropic.com',
     models: ['claude-sonnet-4-5', 'claude-3-5-haiku-latest', 'claude-opus-4-1'],
     keyHint: 'ANTHROPIC_API_KEY',
+    envVar: 'ANTHROPIC_API_KEY',
   },
   google: {
     id: 'google',
@@ -37,6 +65,7 @@ export const PROVIDERS = {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     models: ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro'],
     keyHint: 'GEMINI_API_KEY',
+    envVar: 'GEMINI_API_KEY',
   },
   deepseek: {
     id: 'deepseek',
@@ -45,14 +74,16 @@ export const PROVIDERS = {
     baseUrl: 'https://api.deepseek.com/v1',
     models: ['deepseek-chat', 'deepseek-reasoner'],
     keyHint: 'DEEPSEEK_API_KEY',
+    envVar: 'DEEPSEEK_API_KEY',
   },
   groq: {
     id: 'groq',
     label: 'Groq',
     kind: 'openai',
     baseUrl: 'https://api.groq.com/openai/v1',
-    models: ['llama-3.3-70b-versatile', 'qwen-2.5-32b'],
+    models: ['llama-3.3-70b-versatile', 'qwen2.5-32b'],
     keyHint: 'GROQ_API_KEY',
+    envVar: 'GROQ_API_KEY',
   },
   openrouter: {
     id: 'openrouter',
@@ -61,6 +92,7 @@ export const PROVIDERS = {
     baseUrl: 'https://openrouter.ai/api/v1',
     models: ['openai/gpt-4o-mini', 'anthropic/claude-3.5-sonnet', 'meta-llama/llama-3.3-70b-instruct'],
     keyHint: 'OPENROUTER_API_KEY',
+    envVar: 'OPENROUTER_API_KEY',
   },
   ollama: {
     id: 'ollama',
@@ -69,6 +101,7 @@ export const PROVIDERS = {
     baseUrl: 'http://localhost:11434/v1',
     models: ['llama3.2', 'qwen2.5-coder', 'deepseek-coder-v2'],
     keyHint: 'not required',
+    envVar: '',
   },
   zai: {
     id: 'zai',
@@ -77,6 +110,7 @@ export const PROVIDERS = {
     baseUrl: '',
     models: ['glm-4.6', 'glm-4.5-air'],
     keyHint: 'ZAI_API_KEY (or the sandbox SDK)',
+    envVar: 'ZAI_API_KEY',
   },
 };
 
@@ -89,34 +123,68 @@ let config = null;
 
 export function loadConfig() {
   if (config) return config;
-  try {
-    if (fs.existsSync(CONFIG_PATH)) {
-      config = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) };
+  let loaded = null;
+  if (fs.existsSync(CONFIG_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('ai config is not an object');
+      }
+      loaded = {
+        active: (parsed.active && typeof parsed.active === 'object' && !Array.isArray(parsed.active))
+          ? { ...DEFAULT_CONFIG.active, ...parsed.active }
+          : { ...DEFAULT_CONFIG.active },
+        providers: (parsed.providers && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers))
+          ? { ...parsed.providers }
+          : {},
+      };
+    } catch (e) {
+      const backup = `${CONFIG_PATH}.corrupt.${Date.now()}`;
+      try {
+        fs.renameSync(CONFIG_PATH, backup);
+        console.error(`ai config corrupt (${e.message}); backed up to ${backup}`);
+      } catch {
+        console.error(`ai config corrupt (${e.message}); failed to back up`);
+      }
     }
-  } catch { /* corrupt config — start clean */ }
-  config ||= { ...DEFAULT_CONFIG, providers: {} };
-  config.providers ||= {};
+  }
+  config = loaded || { active: { ...DEFAULT_CONFIG.active }, providers: {} };
   return config;
 }
 
 export function saveConfig(next) {
-  config = next;
+  const tmp = path.join(DATA_DIR, `.ai-config.${crypto.randomBytes(6).toString('hex')}.tmp`);
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, CONFIG_PATH);
+    config = next;
   } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     console.error('ai config save failed:', e.message);
   }
   return config;
 }
 
+function effectiveEnvKey(def, user) {
+  if (!def.envVar) return '';
+  const customBase = !!user.baseUrl && normalizeBaseUrl(user.baseUrl) !== normalizeBaseUrl(def.baseUrl);
+  if (customBase) return '';
+  return process.env[def.envVar] || '';
+}
+
 export function getProviderConfig(id) {
   const cfg = loadConfig();
-  const def = PROVIDERS[id] || { id, label: id, kind: 'openai', baseUrl: '', models: [], keyHint: '' };
-  const user = cfg.providers[id] || {};
+  const def = Object.hasOwn(PROVIDERS, id)
+    ? PROVIDERS[id]
+    : { id, label: id, kind: 'openai', baseUrl: '', models: [], keyHint: '', envVar: '' };
+  const user = Object.hasOwn(cfg.providers, id) && cfg.providers[id] && typeof cfg.providers[id] === 'object'
+    ? cfg.providers[id]
+    : {};
+  const envKey = effectiveEnvKey(def, user);
   return {
     ...def,
-    apiKey: user.apiKey || process.env[def.keyHint] || '',
+    apiKey: user.apiKey || envKey,
     model: user.model || def.models[0] || '',
     baseUrl: user.baseUrl || def.baseUrl,
     enabled: !!user.enabled,
@@ -128,7 +196,8 @@ export function publicConfig() {
   return {
     active: cfg.active,
     providers: Object.values(PROVIDERS).map((def) => {
-      const user = cfg.providers[def.id] || {};
+      const user = Object.hasOwn(cfg.providers, def.id) && cfg.providers[def.id] ? cfg.providers[def.id] : {};
+      const envKey = effectiveEnvKey(def, user);
       return {
         id: def.id,
         label: def.label,
@@ -138,25 +207,64 @@ export function publicConfig() {
         baseUrl: user.baseUrl || def.baseUrl,
         model: user.model || def.models[0] || '',
         enabled: !!user.enabled,
-        hasKey: !!(user.apiKey || process.env[def.keyHint]),
-        keyPreview: user.apiKey ? `${user.apiKey.slice(0, 3)}…${user.apiKey.slice(-2)}` : '',
+        hasKey: !!(user.apiKey || envKey),
+        keyPreview: maskKey(user.apiKey),
       };
     }),
   };
 }
 
 export function setActive(provider, model) {
+  if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('unknown provider');
   const cfg = loadConfig();
-  cfg.active = { provider, model };
-  saveConfig(cfg);
-  return cfg.active;
+  const next = {
+    ...cfg,
+    active: { provider, model: model == null ? '' : String(model) },
+    providers: { ...cfg.providers },
+  };
+  saveConfig(next);
+  return config.active;
 }
 
 export function setProvider(id, patch) {
+  if (!Object.hasOwn(PROVIDERS, id)) throw new Error('unknown provider');
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('patch must be an object');
+  }
+  const def = PROVIDERS[id];
   const cfg = loadConfig();
-  cfg.providers[id] = { ...(cfg.providers[id] || {}), ...patch };
-  saveConfig(cfg);
-  return cfg.providers[id];
+  const prev = Object.hasOwn(cfg.providers, id) && cfg.providers[id] ? cfg.providers[id] : {};
+  const updated = { ...prev };
+  const hasNewKey = Object.hasOwn(patch, 'apiKey') && typeof patch.apiKey === 'string' && patch.apiKey.length > 0;
+
+  for (const key of Object.keys(patch)) {
+    if (!PATCH_KEYS.has(key)) continue;
+    const val = patch[key];
+    if (key === 'baseUrl') {
+      const nextUrl = validateBaseUrl(val);
+      const prevEffective = normalizeBaseUrl(prev.baseUrl || def.baseUrl);
+      const nextEffective = normalizeBaseUrl(nextUrl || def.baseUrl);
+      if (nextEffective !== prevEffective && !hasNewKey) {
+        // Avoid sending an existing stored API key to a different origin.
+        updated.apiKey = '';
+      }
+      updated.baseUrl = nextUrl;
+    } else if (key === 'apiKey') {
+      updated.apiKey = typeof val === 'string' ? val : '';
+    } else if (key === 'model') {
+      updated.model = typeof val === 'string' ? val : '';
+    } else if (key === 'enabled') {
+      updated.enabled = !!val;
+    }
+  }
+
+  const next = {
+    ...cfg,
+    active: { ...cfg.active },
+    providers: { ...cfg.providers, [id]: updated },
+  };
+  saveConfig(next);
+  return config.providers[id] || {};
 }
 
 // ---------- completion ----------
@@ -222,9 +330,12 @@ async function googleChat({ baseUrl, apiKey, model, messages, temperature, maxTo
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
-  const res = await fetch(`${baseUrl.replace(/\/$/, '')}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+  const res = await fetch(`${baseUrl.replace(/\/$/, '')}/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
     body: JSON.stringify({
       system_instruction: system ? { parts: [{ text: system }] } : undefined,
       contents,
@@ -241,11 +352,11 @@ async function googleChat({ baseUrl, apiKey, model, messages, temperature, maxTo
 }
 
 let zaiPromise = null;
-async function zaiChat({ model, messages, temperature, maxTokens, timeoutMs, apiKey }) {
+async function zaiChat({ baseUrl, model, messages, temperature, maxTokens, timeoutMs, apiKey }) {
   // Prefer the configured endpoint/key when present, otherwise fall back to
   // the sandbox SDK that ships with the project.
   if (apiKey) {
-    const base = process.env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4';
+    const base = baseUrl || process.env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4';
     return openaiChat({ baseUrl: base, apiKey, model, messages, temperature, maxTokens, timeoutMs });
   }
   if (!zaiPromise) {
@@ -254,11 +365,25 @@ async function zaiChat({ model, messages, temperature, maxTokens, timeoutMs, api
       .catch((e) => { zaiPromise = null; throw e; });
   }
   const zai = await zaiPromise;
-  const completion = await Promise.race([
-    zai.chat.completions.create({ messages, thinking: { type: 'disabled' } }),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('LLM timeout')), timeoutMs)),
-  ]);
-  return completion.choices?.[0]?.message?.content ?? '';
+  let timer;
+  try {
+    const completion = await Promise.race([
+      zai.chat.completions.create({ messages, thinking: { type: 'disabled' } }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('LLM timeout')), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    return completion.choices?.[0]?.message?.content ?? '';
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function isRetryable(errMsg) {
+  const msg = String(errMsg || '');
+  return /^\s*(?:429|5\d\d)\b/.test(msg)
+    || /rate[\s_]limit|timeout|econn|fetch failed/i.test(msg);
 }
 
 /**
@@ -268,12 +393,13 @@ async function zaiChat({ model, messages, temperature, maxTokens, timeoutMs, api
 export async function chatCompletion(opts = {}) {
   const cfg = loadConfig();
   const providerId = opts.provider || cfg.active.provider || 'zai';
-  const model = opts.model || cfg.active.model || PROVIDERS[providerId]?.models[0] || '';
+  const activeModel = providerId === cfg.active.provider ? cfg.active.model : '';
   const p = getProviderConfig(providerId);
+  const model = opts.model || activeModel || p.model || (Object.hasOwn(PROVIDERS, providerId) ? PROVIDERS[providerId].models[0] : '') || '';
   const base = {
     apiKey: p.apiKey,
     baseUrl: p.baseUrl,
-    model: model || p.model,
+    model,
     messages: opts.messages,
     temperature: opts.temperature ?? 0.4,
     maxTokens: opts.maxTokens ?? 4096,
@@ -312,13 +438,13 @@ export async function chatWithFallback(preferred, messages, opts = {}) {
   let lastErr = null;
   for (const id of order) {
     try {
-      const text = await chatCompletion({ ...opts, provider: id, messages });
+      const keepModel = id === preferred || (!preferred && id === cfg.active.provider);
+      const callOpts = keepModel ? opts : { ...opts, model: undefined };
+      const text = await chatCompletion({ ...callOpts, provider: id, messages });
       return { text, provider: id };
     } catch (e) {
       lastErr = e;
-      const msg = String(e.message || '');
-      const retryable = /429|rate|timeout|5\d\d|ECONN|fetch failed/i.test(msg);
-      if (!retryable) break;
+      if (!isRetryable(e?.message || e)) break;
     }
   }
   throw lastErr || new Error('no provider available');
@@ -330,7 +456,7 @@ export async function testProvider(id) {
   const text = await chatCompletion({
     provider: id,
     messages: [{ role: 'user', content: 'Reply with exactly: ok' }],
-    maxTokens: 8,
+    maxTokens: 64,
     temperature: 0,
     timeoutMs: 20_000,
   });

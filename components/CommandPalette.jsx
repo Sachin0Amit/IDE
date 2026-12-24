@@ -54,6 +54,9 @@ export default function CommandPalette({
       }));
     }
     if (mode === 'symbols') {
+      if (!activeFile) {
+        return [{ key: 'no-file', icon: <IconChevronRight width={13} height={13} />, title: 'Open a file to browse symbols', hint: '', action: () => {} }];
+      }
       const needle = q.trim().toLowerCase();
       const list = needle ? symbols.filter((s) => s.name.toLowerCase().includes(needle)) : symbols;
       return list.slice(0, 50).map((s) => ({
@@ -65,6 +68,9 @@ export default function CommandPalette({
       }));
     }
     if (mode === 'lines') {
+      if (!activeFile) {
+        return [{ key: 'no-file', icon: <IconChevronRight width={13} height={13} />, title: 'Open a file to go to a line', hint: '', action: () => {} }];
+      }
       const n = parseInt(q, 10);
       if (!Number.isFinite(n) || n <= 0) {
         return [{ key: 'hint', icon: <IconChevronRight width={13} height={13} />, title: `Type a line number to go to in ${activeFile}`, hint: '', action: () => {} }];
@@ -93,13 +99,12 @@ export default function CommandPalette({
       key: f, icon: <IconFile width={13} height={13} />, title: f,
       hint: linePart ? `:Ln ${linePart}` : '',
       action: () => {
-        onOpenFile(f);
         const n = parseInt(linePart, 10);
-        if (Number.isFinite(n) && n > 0) setTimeout(() => onJumpLine(f, n), 240);
+        if (Number.isFinite(n) && n > 0) onJumpLine(f, n);
+        else onOpenFile(f);
       },
     }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, q, linePart, commands, files, symbols, activeFile]);
+  }, [mode, q, linePart, commands, files, symbols, activeFile, currentTheme, onSetTheme, onOpenFile, onJumpLine]);
 
   useEffect(() => { setIndex(0); }, [query, mode]);
 
@@ -115,7 +120,7 @@ export default function CommandPalette({
   };
 
   const onKey = (e) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); setIndex((i) => Math.min(i + 1, items.length - 1)); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); setIndex((i) => (items.length ? Math.min(i + 1, items.length - 1) : 0)); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setIndex((i) => Math.max(i - 1, 0)); }
     else if (e.key === 'Enter') { e.preventDefault(); run(items[index]); }
     else if (e.key === 'Escape') { e.preventDefault(); onClose(); }
@@ -149,7 +154,7 @@ export default function CommandPalette({
               <span className="pi-icon">{item.icon}</span>
               <span className="pi-title">{item.title}</span>
               {item.category && i === 0 ? <span className="pi-hint">{item.category}</span> : null}
-              {item.hint ? <span className="pi-hint">{typeof item.hint === 'string' ? item.hint : ''}{item.hint && item.hint.kbd ? <kbd>{item.hint.kbd}</kbd> : null}</span> : null}
+              {item.hint ? <span className="pi-hint">{typeof item.hint === 'string' ? item.hint : ''}</span> : null}
             </div>
           ))}
         </div>

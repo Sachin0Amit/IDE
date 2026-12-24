@@ -1,0 +1,16 @@
+[package]
+name = "cloudstudio-desktop"
+version = "1.0.0"
+edition = "2021"
+description = "CloudStudio IDE desktop shell (Tauri v2) bundling the static frontend and Rust backend sidecar for Linux and Windows."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

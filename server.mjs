@@ -1,27 +1,50 @@
 // Custom server: Next.js pages + HTTP API + WebSocket collaboration, all on
-// port 3000 (the only port the preview gateway forwards).
+// a single port (the only port the preview gateway forwards).
 import { createServer } from 'node:http';
 import next from 'next';
 import { attachWs } from './server/ws.mjs';
 import { handleApi } from './server/api.mjs';
 
 const dev = process.env.NODE_ENV !== 'production';
-const app = next({ dev, hostname: '0.0.0.0', port: 3000 });
+const bind = process.env.CS_BIND || '0.0.0.0';
+const port = Number(process.env.PORT) || 3000;
+const app = next({ dev, hostname: bind, port });
 const handle = app.getRequestHandler();
 
 await app.prepare();
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://sandbox');
-  if (url.pathname.startsWith('/api/')) {
-    await handleApi(req, res, url);
+  let url;
+  try {
+    url = new URL(req.url, 'http://sandbox');
+  } catch {
+    if (!res.headersSent && !res.destroyed) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+    }
     return;
   }
-  handle(req, res);
+  try {
+    if (url.pathname.startsWith('/api/')) {
+      await handleApi(req, res, url);
+      return;
+    }
+    await handle(req, res);
+  } catch (err) {
+    console.error('[cloudstudio] request error:', err?.message || err);
+    if (!res.headersSent && !res.destroyed) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Internal Server Error');
+    }
+  }
 });
 
 attachWs(server);
 
-server.listen(3000, '0.0.0.0', () => {
-  console.log(`[cloudstudio] ready on http://0.0.0.0:3000 (${dev ? 'dev' : 'prod'})`);
+server.on('close', () => {
+  try { Promise.resolve(app.close?.()).catch(() => {}); } catch { /* ignore */ }
+});
+
+server.listen(port, bind, () => {
+  console.log(`[cloudstudio] ready on http://${bind}:${port} (${dev ? 'dev' : 'prod'})`);
 });

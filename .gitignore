@@ -34,3 +34,9 @@ backend/target/
 # runtime account store + session secret (never commit)
 data/users.json
 data/session-secret
+
+# Tauri desktop build artifacts (staged by scripts/build-desktop.mjs)
+src-tauri/target/
+src-tauri/binaries/
+src-tauri/resources/
+src-tauri/gen/

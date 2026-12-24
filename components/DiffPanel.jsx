@@ -7,7 +7,7 @@ export function diffLines(a, b) {
   const A = String(a ?? '').split('\n');
   const B = String(b ?? '').split('\n');
   const n = A.length, m = B.length;
-  if (n * m > 4_000_000) return [{ kind: 'same', text: b }];
+  if (n * m > 4_000_000) return [{ kind: 'note', text: 'File too large for inline diff' }];
   const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
@@ -26,29 +26,42 @@ export function diffLines(a, b) {
   return out;
 }
 
-export default function DiffPanel({ checkpoints, current, selectedId, onSelectId }) {
+export default function DiffPanel({ checkpoints = [], current = {}, selectedId, onSelectId }) {
   const [selected, setSelected] = useState('');
-  const effective = selectedId || selected || (checkpoints.length ? String(checkpoints[checkpoints.length - 1].id) : '');
-  const cp = checkpoints.find((c) => String(c.id) === String(effective)) || checkpoints[checkpoints.length - 1];
-  const before = cp ? cp.files || {} : {};
-  const paths = [...new Set([...Object.keys(before), ...Object.keys(current)])].sort();
+  const requested = selectedId || selected;
+  const found = requested ? checkpoints.find((c) => String(c.id) === String(requested)) : null;
+  const missingSelection = !!(requested && !found && checkpoints.length > 0);
+  const cp = found || checkpoints[checkpoints.length - 1];
 
-  const diffs = useMemo(
-    () => paths.map((p) => ({ path: p, lines: diffLines(before[p] ?? '', current[p] ?? '') })),
-    [before, current, paths]
-  );
+  const diffs = useMemo(() => {
+    const before = cp ? cp.files || {} : {};
+    const paths = [...new Set([...Object.keys(before), ...Object.keys(current)])].sort();
+    return paths.map((p) => ({ path: p, lines: diffLines(before[p] ?? '', current[p] ?? '') }));
+  }, [cp, current]);
 
   return (
     <div>
       <div className="diff-toolbar">
-        <select value={cp ? cp.id : ''} onChange={(e) => { setSelected(''); onSelectId?.(e.target.value); }}>
+        <select
+          value={cp ? cp.id : ''}
+          aria-label="Compare against checkpoint"
+          onChange={(e) => {
+            if (selectedId === undefined) setSelected(e.target.value);
+            onSelectId?.(e.target.value);
+          }}
+        >
           {checkpoints.length === 0 ? <option value="">no checkpoints yet</option> : null}
           {checkpoints.map((c) => (
             <option key={c.id} value={c.id}>
-              {c.label} — {new Date(c.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              {c.label} — {Number.isFinite(c.ts) ? new Date(c.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
             </option>
           ))}
         </select>
+        {missingSelection ? (
+          <span style={{ fontSize: 11, color: 'var(--text-dim)', marginLeft: 8 }}>
+            Selected checkpoint not found — showing latest.
+          </span>
+        ) : null}
       </div>
       {checkpoints.length === 0 ? (
         <div className="diff-empty">Save a checkpoint (Ctrl+S or the Timeline view) — this panel diffs the live workspace against it in real time.</div>

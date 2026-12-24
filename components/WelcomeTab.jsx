@@ -1,6 +1,6 @@
 'use client';
 
-import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconSplit, IconTerminal, IconBell, IconUsers } from './Icons.jsx';
+import { IconRocket, IconSparkle, IconFile, IconPlay, IconSearch, IconGear, IconTerminal, IconBell, IconUsers } from './Icons.jsx';
 import PeerAvatar from './PeerAvatar';
 
 // Welcome page (VS Code Start style) shown in the first editor group when
@@ -15,7 +15,7 @@ export default function WelcomeTab({ onNewFile, onOpenPalette, onRun, onAgent, o
         <h2>Start</h2>
         <ul className="welcome-list">
           <li className="welcome-link" onClick={onNewFile}><IconFile width={14} height={14} /> New file… <span className="kbd-note">Ctrl+N</span></li>
-          <li className="welcome-link" onClick={onOpenPalette}><IconSearch width={14} height={14} /> Go to file… <span className="kbd-note">Ctrl+P</span></li>
+          <li className="welcome-link" onClick={() => onOpenPalette('files')}><IconSearch width={14} height={14} /> Go to file… <span className="kbd-note">Ctrl+P</span></li>
           <li className="welcome-link" onClick={() => onOpenPalette('commands')}><IconRocket width={14} height={14} /> Command palette <span className="kbd-note">Ctrl+Shift+P</span></li>
           <li className="welcome-link" onClick={onRun}><IconPlay width={14} height={14} /> Run the active file <span className="kbd-note">F5</span></li>
           <li className="welcome-link" onClick={onAgent}><IconSparkle width={14} height={14} /> Open the Agent panel <span className="kbd-note">Ctrl+Shift+A</span></li>

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CloudStudio IDE",
+  "version": "1.0.0",
+  "identifier": "com.cloudstudio.ide",
+  "mainBinaryName": "cloudstudio-ide",
+  "build": {
+    "frontendDist": "fallback-dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "Real-time collaborative IDE with CRDT editing and AI agents",
+    "longDescription": "CloudStudio IDE is a local-first, real-time collaborative IDE featuring Yjs CRDT multi-cursor editing, sandboxed code execution, multi-provider AI agents, checkpoints, diff, replay, and voice chat.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "externalBin": [
+      "binaries/cloudstudio-server"
+    ],
+    "resources": {
+      "resources/out/": "out/"
+    },
+    "linux": {
+      "deb": {
+        "section": "devel"
+      },
+      "rpm": {
+        "release": "1"
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "both"
+      }
+    }
+  }
+}

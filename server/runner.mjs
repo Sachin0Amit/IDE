@@ -3,26 +3,95 @@
 // resource caps. The gateway API is shaped so a container backend can be
 // swapped in without touching callers.
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 const TIMEOUT_MS = 10_000;
 const MAX_OUTPUT = 256 * 1024;
+const IS_WIN = process.platform === 'win32';
+const BIN_NAME = IS_WIN ? 'a.exe' : 'a.out';
+
+let cachedRustc = undefined;
+let cachedPython = undefined;
+
+function isFile(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
+
+// Resolve the real rustc binary (a rustup shim needs RUSTUP_HOME, which
+// the sandboxed child env does not carry, so we follow it to the actual
+// toolchain binary once at startup).
+function resolveRustc() {
+  if (cachedRustc !== undefined) return cachedRustc;
+  const exe = IS_WIN ? 'rustc.exe' : 'rustc';
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  const rustupHome = process.env.RUSTUP_HOME || (home ? path.join(home, '.rustup') : '');
+  if (rustupHome) {
+    try {
+      const toolchainsDir = path.join(rustupHome, 'toolchains');
+      for (const entry of fs.readdirSync(toolchainsDir)) {
+        const candidate = path.join(toolchainsDir, entry, 'bin', exe);
+        if (isFile(candidate)) {
+          cachedRustc = candidate;
+          return cachedRustc;
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, exe);
+    if (isFile(candidate)) {
+      cachedRustc = candidate;
+      return cachedRustc;
+    }
+  }
+  cachedRustc = 'rustc';
+  return cachedRustc;
+}
+
+function resolvePython() {
+  if (cachedPython !== undefined) return cachedPython;
+  const candidates = IS_WIN ? ['python.exe', 'python3.exe'] : ['python3', 'python'];
+  const pathEnv = process.env.PATH || '';
+  for (const name of candidates) {
+    for (const dir of pathEnv.split(path.delimiter)) {
+      if (!dir) continue;
+      const candidate = path.join(dir, name);
+      if (isFile(candidate)) {
+        cachedPython = candidate;
+        return cachedPython;
+      }
+    }
+  }
+  cachedPython = IS_WIN ? 'python' : 'python3';
+  return cachedPython;
+}
+
+function prefixRel(relEntry) {
+  return `./${String(relEntry).replace(/\\/g, '/')}`;
+}
 
 // Languages the sandbox can actually run, with the command needed per entry.
 const LANGS = {
   javascript: { exts: ['js', 'mjs', 'cjs'], kind: 'interpreted', cmd: (f) => ['node', [f]] },
-  python: { exts: ['py'], kind: 'interpreted', cmd: (f) => ['python3', ['-I', f]] },
+  python: { exts: ['py'], kind: 'interpreted', cmd: (f) => [resolvePython(), ['-I', f]] },
   html: { exts: ['html', 'htm'], kind: 'preview' },
-  c: { exts: ['c'], kind: 'compiled', cmd: (f) => ['gcc', [f, '-o', 'a.out'], 'a.out'] },
-  cpp: { exts: ['cpp', 'cc', 'cxx'], kind: 'compiled', cmd: (f) => ['g++', [f, '-o', 'a.out'], 'a.out'] },
+  c: { exts: ['c'], kind: 'compiled', cmd: (f) => ['gcc', [f, '-o', BIN_NAME], BIN_NAME] },
+  cpp: { exts: ['cpp', 'cc', 'cxx'], kind: 'compiled', cmd: (f) => ['g++', [f, '-o', BIN_NAME], BIN_NAME] },
+  rust: { exts: ['rs'], kind: 'compiled', cmd: (f) => [resolveRustc(), ['--edition=2021', f, '-o', BIN_NAME], BIN_NAME] },
   java: { exts: ['java'], kind: 'java-missing-jdk' },
   perl: { exts: ['pl'], kind: 'interpreted', cmd: (f) => ['perl', [f]] },
 };
 
 export function languageFor(p) {
-  const ext = String(p).split('.').pop().toLowerCase();
+  const base = path.posix.basename(String(p || '').replace(/\\/g, '/'));
+  const idx = base.lastIndexOf('.');
+  if (idx <= 0 || idx === base.length - 1) return null;
+  const ext = base.slice(idx + 1).toLowerCase();
   for (const [id, def] of Object.entries(LANGS)) {
     if (def.exts.includes(ext)) return id;
   }
@@ -39,52 +108,53 @@ export function availableLanguages() {
 export async function runCode({ language, path: entryPath, files }) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cs-run-'));
   try {
-    for (const [p, content] of Object.entries(files || {})) {
+    const fileMap = files && typeof files === 'object' ? files : {};
+    for (const [p, content] of Object.entries(fileMap)) {
       const target = safeJoin(dir, p);
       if (!target) continue;
       await fsp.mkdir(path.dirname(target), { recursive: true });
       await fsp.writeFile(target, String(content ?? ''), 'utf8');
     }
     const entry = safeJoin(dir, entryPath);
-    if (!entry) return { ok: false, output: `invalid path: ${entryPath}`, durationMs: 0, timedOut: false };
-    const def = LANGS[language];
-    if (!def) return { ok: false, output: `unsupported language: ${language}`, durationMs: 0, timedOut: false };
+    if (!entry) return { ok: false, exitCode: -1, output: `invalid path: ${entryPath}`, durationMs: 0, timedOut: false };
+    const def = Object.hasOwn(LANGS, language) ? LANGS[language] : null;
+    if (!def) return { ok: false, exitCode: -1, output: `unsupported language: ${language}`, durationMs: 0, timedOut: false };
 
     const t0 = Date.now();
+    const relArg = prefixRel(path.relative(dir, entry));
     let res;
     if (def.kind === 'compiled') {
       // compile then run, each with its own timeout budget
-      const [cc, cargs, bin] = def.cmd(path.basename(entry));
+      const [cc, cargs, bin] = def.cmd(relArg);
       const c1 = await spawnCapture(cc, cargs, { cwd: dir, timeoutMs: TIMEOUT_MS });
-      if (c1.code !== 0) {
-        const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).trim();
-        return { ok: false, exitCode: c1.code, timedOut: c1.timedOut, output: `compile error:\n${out}`, durationMs: Date.now() - t0 };
+      if (c1.timedOut || c1.code !== 0) {
+        const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).slice(0, MAX_OUTPUT).trim();
+        const suffix = c1.timedOut ? `\n[sandbox] timed out after ${TIMEOUT_MS / 1000}s` : '';
+        return {
+          ok: false,
+          exitCode: c1.timedOut ? null : c1.code,
+          timedOut: c1.timedOut,
+          output: `compile error:\n${out}${suffix}`.slice(0, MAX_OUTPUT),
+          durationMs: Date.now() - t0,
+        };
       }
-      res = await spawnCapture(`./${bin}`, [], { cwd: dir, timeoutMs: TIMEOUT_MS });
+      const binCmd = IS_WIN ? path.join(dir, bin) : `./${bin}`;
+      res = await spawnCapture(binCmd, [], { cwd: dir, timeoutMs: TIMEOUT_MS });
     } else if (def.kind === 'java-missing-jdk') {
       return { ok: false, exitCode: -1, timedOut: false, output: 'The Java runtime is present but this server has no JDK compiler (javac). Install a JDK to run .java files.', durationMs: 0 };
-    } else if (def.kind === 'java') {
-      // javac Main.java && java -cp . Main
-      const base = path.basename(entry, '.java');
-      const c1 = await spawnCapture('javac', [path.basename(entry)], { cwd: dir, timeoutMs: TIMEOUT_MS });
-      if (c1.code !== 0) {
-        const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).trim();
-        return { ok: false, exitCode: c1.code, timedOut: c1.timedOut, output: `compile error:\n${out}`, durationMs: Date.now() - t0 };
-      }
-      res = await spawnCapture('java', ['-cp', '.', base], { cwd: dir, timeoutMs: TIMEOUT_MS });
     } else if (def.kind === 'preview') {
       return { ok: true, exitCode: 0, timedOut: false, output: '(HTML preview — press the Preview button)', durationMs: 0 };
     } else {
-      const [cmd, args] = def.cmd(path.basename(entry));
+      const [cmd, args] = def.cmd(relArg);
       res = await spawnCapture(cmd, args, { cwd: dir, timeoutMs: TIMEOUT_MS });
     }
 
     const output = (res.stdout + (res.stderr ? `\n${res.stderr}` : '')).slice(0, MAX_OUTPUT).trim();
     return {
       ok: res.timedOut ? false : res.code === 0,
-      exitCode: res.code,
+      exitCode: res.timedOut ? null : res.code,
       timedOut: res.timedOut,
-      output: res.timedOut ? `${output}\n[sandbox] timed out after ${TIMEOUT_MS / 1000}s` : output,
+      output: res.timedOut ? `${output}\n[sandbox] timed out after ${TIMEOUT_MS / 1000}s`.slice(0, MAX_OUTPUT) : output,
       durationMs: Date.now() - t0,
     };
   } finally {
@@ -92,79 +162,153 @@ export async function runCode({ language, path: entryPath, files }) {
   }
 }
 
+function buildChildEnv(cwd) {
+  const env = { PATH: process.env.PATH, HOME: cwd, PYTHONIOENCODING: 'utf-8' };
+  if (IS_WIN) {
+    for (const key of ['SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'PATHEXT']) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+  }
+  return env;
+}
+
+function killTree(child) {
+  if (!child.pid) return;
+  if (IS_WIN) {
+    try {
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => { try { child.kill('SIGKILL'); } catch { /* ignore */ } });
+    } catch {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
+}
+
 function spawnCapture(cmd, args, { cwd, timeoutMs }) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, {
       cwd,
-      env: { PATH: process.env.PATH, HOME: cwd, PYTHONIOENCODING: 'utf-8' },
+      env: buildChildEnv(cwd),
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true, // own process group so we can kill the whole tree
+      detached: !IS_WIN, // own process group on Unix so we can kill the whole tree
+      windowsHide: true,
     });
-    let stdout = '', stderr = '', done = false;
-    const cap = (s) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) : s);
-    child.stdout.on('data', (d) => { stdout = cap(stdout + d.toString()); });
-    child.stderr.on('data', (d) => { stderr = cap(stderr + d.toString()); });
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let done = false;
+    const push = (chunks, d, current) => {
+      if (current >= MAX_OUTPUT) return current;
+      const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+      const remaining = MAX_OUTPUT - current;
+      if (buf.length > remaining) {
+        chunks.push(buf.subarray(0, remaining));
+        return MAX_OUTPUT;
+      }
+      chunks.push(buf);
+      return current + buf.length;
+    };
+    child.stdout.on('data', (d) => { outBytes = push(outChunks, d, outBytes); });
+    child.stderr.on('data', (d) => { errBytes = push(errChunks, d, errBytes); });
     const finish = (code, timedOut) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ code, timedOut, stdout, stderr });
+      resolve({
+        code,
+        timedOut,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
     };
     const timer = setTimeout(() => {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
-      finish(-1, true);
+      killTree(child);
+      finish(null, true);
     }, timeoutMs);
-    child.on('error', (e) => { stderr += `\n[sandbox] ${e.message}`; finish(-1, false); });
+    timer.unref?.();
+    child.on('error', (e) => {
+      errBytes = push(errChunks, Buffer.from(`\n[sandbox] ${e.message}`), errBytes);
+      finish(-1, false);
+    });
     child.on('close', (code) => finish(code, false));
   });
 }
 
 function safeJoin(root, p) {
-  const rel = String(p || '').replace(/^\/+/, '');
-  if (!rel || rel.split('/').some((seg) => seg === '..')) return null;
+  const raw = String(p || '');
+  if (raw.includes('\\') || raw.includes('\0')) return null;
+  const rel = raw.replace(/^\/+/, '');
+  if (!rel || rel.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return null;
   const full = path.resolve(root, rel);
-  return full.startsWith(path.resolve(root) + path.sep) || full === path.resolve(root) ? full : null;
+  const resolvedRoot = path.resolve(root);
+  return full.startsWith(resolvedRoot + path.sep) || full === resolvedRoot ? full : null;
 }
 
-// Syntax checking (IDE "Problems" feature): node --check / py_compile,
+// Syntax checking (IDE "Problems" feature): node --check / py_compile / rustc,
 // never executes user code, 5s timeout.
 export async function checkSyntax({ path: entryPath, files }) {
   const language = languageFor(entryPath);
-  if (!language || language === 'html') return { problems: [] };
+  if (language !== 'python' && language !== 'javascript' && language !== 'rust') return { problems: [] };
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cs-check-'));
   try {
+    const fileMap = files && typeof files === 'object' ? files : {};
     const entry = safeJoin(dir, entryPath);
     if (!entry) return { problems: [] };
     await fsp.mkdir(path.dirname(entry), { recursive: true });
-    await fsp.writeFile(entry, String(files[entryPath] ?? ''), 'utf8');
-    const cmd = language === 'python' ? 'python3' : 'node';
-    const args = language === 'python' ? ['-I', '-m', 'py_compile', entry] : ['--check', entry];
+    await fsp.writeFile(entry, String(fileMap[entryPath] ?? ''), 'utf8');
+    const relArg = prefixRel(path.relative(dir, entry));
+    let cmd;
+    let args;
+    if (language === 'python') {
+      cmd = resolvePython();
+      args = ['-I', '-m', 'py_compile', relArg];
+    } else if (language === 'rust') {
+      cmd = resolveRustc();
+      args = ['--edition=2021', '--emit=metadata', '--crate-type=lib', '--crate-name', 'cs_check', relArg];
+    } else {
+      cmd = 'node';
+      args = ['--check', relArg];
+    }
     const res = await spawnCapture(cmd, args, { cwd: dir, timeoutMs: 5000 });
     const stderr = res.stderr || '';
     const problems = [];
     if (res.code !== 0) {
+      let line = null;
+      let message = null;
       if (language === 'python') {
-        const lineMatch = stderr.match(/File "(?:.*\/)?(.+?)", line (\d+)/);
+        const sorryMatch = stderr.match(/Sorry:\s*([^\n(]+?)\s*\([^,\n]+,\s*line\s*(\d+)\)/);
+        const fileMatch = stderr.match(/File "[^"\n]+",\s*line\s*(\d+)/);
         const errMatch = stderr.match(/^(\w*(?:Error|Warning)[^\n]*)$/m);
-        if (lineMatch) {
-          problems.push({
-            path: entryPath,
-            line: Number(lineMatch[2]) || 1,
-            message: (errMatch ? errMatch[1] : 'Syntax error').trim().slice(0, 200),
-          });
+        if (sorryMatch) {
+          message = sorryMatch[1].trim();
+          line = Number(sorryMatch[2]) || 1;
+        } else {
+          if (fileMatch) line = Number(fileMatch[1]) || 1;
+          if (errMatch) message = errMatch[1].trim();
         }
+      } else if (language === 'rust') {
+        const lineMatch = stderr.match(/-->\s*.+?:(\d+)(?::\d+)?/);
+        const errMatch = stderr.match(/^error(?:\[E\d+\])?:\s*([^\n]+)/m);
+        if (lineMatch) line = Number(lineMatch[1]) || 1;
+        if (errMatch) message = `error: ${errMatch[1].trim()}`;
       } else {
-        // node --check: "/dir/file.js:3" or "[stdin]:3"
-        const lineMatch = stderr.match(/(?:^|\n)(?:[^\s:]*\/)?([A-Za-z0-9_.-]+\.[a-z]+):(\d+)/);
+        // node --check: "/dir with spaces/file.js:3" or "C:\dir\file.JS:3"
+        const lineMatch = stderr.match(/(?:^|\n)(.+?\.(?:js|mjs|cjs)):(\d+)(?::\d+)?/i);
         const errMatch = stderr.match(/^([A-Za-z]*(?:Error|ReferenceError)[^\n]*)$/m);
-        if (lineMatch) {
-          problems.push({
-            path: entryPath,
-            line: Number(lineMatch[2]) || 1,
-            message: (errMatch ? errMatch[1] : 'Syntax error').trim().slice(0, 200),
-          });
-        }
+        if (lineMatch) line = Number(lineMatch[2]) || 1;
+        if (errMatch) message = errMatch[1].trim();
       }
+      problems.push({
+        path: entryPath,
+        line: line || 1,
+        message: (message || 'Syntax error').slice(0, 200),
+      });
     }
     return { problems, exitCode: res.code };
   } finally {

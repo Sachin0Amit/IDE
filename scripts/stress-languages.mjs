@@ -5,27 +5,42 @@
 //
 //   node scripts/stress-languages.mjs     # server must be on :3000
 const HTTP = process.env.SMOKE_HTTP || 'http://127.0.0.1:3000';
+const WS_URL = process.env.SMOKE_WS || 'ws://127.0.0.1:3000/ws';
 const ROOM = 'stress-' + Math.random().toString(36).slice(2, 8);
+const FETCH_TIMEOUT_MS = 30_000;
 
-let passed = 0, failed = 0;
+let passed = 0;
+let failed = 0;
 function ok(name, cond, detail = '') {
   if (cond) { passed++; console.log(`  ok  ${name}`); }
   else { failed++; console.error(`FAIL  ${name} ${detail}`); }
 }
 
-async function api(path, body) {
-  const res = await fetch(HTTP + path, {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, timeoutMs = 15_000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (await fn()) return true;
+    await sleep(100);
+  }
+  return false;
+}
+
+async function api(urlPath, body) {
+  const res = await fetch(HTTP + urlPath, {
     method: body ? 'POST' : 'GET',
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
   return { status: res.status, data };
 }
 
-async function runFile(path) {
-  return api('/api/run', { room: ROOM, path, name: 'Stress' });
+async function runFile(filePath) {
+  return api('/api/run', { room: ROOM, path: filePath, name: 'Stress' });
 }
 
 async function main() {
@@ -33,14 +48,29 @@ async function main() {
   console.log('[0] seed the room with test programs in every language');
   const { WebSocket } = await import('ws');
   const Y = await import('yjs');
-  const ws = new WebSocket(`ws://127.0.0.1:3000/ws?room=${ROOM}&name=Seeder&color=%23fff`);
+  const ws = new WebSocket(`${WS_URL}?room=${ROOM}&name=Seeder&color=%23fff`);
   const doc = new Y.Doc();
   let serverVector = null;
-  await new Promise((r) => { ws.on('open', r); });
+  let gotHello = false;
+  let synced = false;
+
+  const safeSend = (data) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(data);
+  };
+
+  ws.on('error', (err) => {
+    console.error('ws error:', err.message);
+  });
+
+  await new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+
   // outbound: local (non-server-origin) updates go to the hub
   doc.on('update', (update, origin) => {
     if (origin !== 'server') {
-      ws.send(Buffer.concat([Buffer.from([0]), Buffer.from(update)]));
+      safeSend(Buffer.concat([Buffer.from([0]), Buffer.from(update)]));
     }
   });
   ws.on('message', (data, isBinary) => {
@@ -50,17 +80,23 @@ async function main() {
       if (buf[0] === 0) Y.applyUpdate(doc, payload, 'server');
       else if (buf[0] === 3) {
         Y.applyUpdate(doc, payload, 'server');
-        if (serverVector) ws.send(Buffer.concat([Buffer.from([0]), Buffer.from(Y.encodeStateAsUpdate(doc, serverVector))]));
+        if (serverVector) {
+          safeSend(Buffer.concat([Buffer.from([0]), Buffer.from(Y.encodeStateAsUpdate(doc, serverVector))]));
+        }
+        synced = true;
       } else if (buf[0] === 2) serverVector = payload;
     } else {
       const m = JSON.parse(buf.toString());
       if (m.t === 'hello') {
-        ws.send(JSON.stringify({ t: 'register', clientId: doc.clientID }));
-        ws.send(Buffer.concat([Buffer.from([0]), Buffer.from(Y.encodeStateVector(doc))]));
+        gotHello = true;
+        safeSend(JSON.stringify({ t: 'register', clientId: doc.clientID }));
+        safeSend(Buffer.concat([Buffer.from([2]), Buffer.from(Y.encodeStateVector(doc))]));
       }
     }
   });
-  await new Promise((r) => setTimeout(r, 700));
+
+  const ready = await waitFor(() => gotHello && synced, 10_000);
+  if (!ready) throw new Error('timed out waiting for hello + initial CRDT sync');
 
   const FILES = {
     // ---- success paths, one per language ----
@@ -96,7 +132,13 @@ async function main() {
       doc.getText(`file:${p}`).insert(0, content);
     }
   });
-  await new Promise((r) => setTimeout(r, 1200));
+  const expectedFiles = Object.keys(FILES);
+  const seeded = await waitFor(async () => {
+    const info = await api(`/api/room?room=${ROOM}`);
+    const present = new Set((info.data?.files || []).map((f) => f.path));
+    return expectedFiles.every((f) => present.has(f));
+  }, 15_000);
+  if (!seeded) throw new Error('timed out waiting for seeded files to appear on server');
 
   console.log('\n[1] every language: success path');
   const r1 = await runFile('ok_js.js');

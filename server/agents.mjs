@@ -8,15 +8,11 @@
 // ============================================================
 
 import * as Y from 'yjs';
-import { Awareness } from 'y-protocols/awareness.js';
-import { exec } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import { promisify } from 'node:util';
+import { Awareness, removeAwarenessStates } from 'y-protocols/awareness.js';
+import { spawn } from 'node:child_process';
 import { chatWithFallback } from './ai-hub.mjs';
 import { runCode, languageFor } from './runner.mjs';
-
-const execAsync = promisify(exec);
+import { isValidPath } from './rooms.mjs';
 
 export const AGENT_COLORS = ['#d99a4e', '#7c9cff', '#4fb286', '#c678dd', '#e06c75', '#56b6c2'];
 const AGENT_NAMES = ['Orion', 'Vega', 'Lyra', 'Atlas', 'Nova', 'Juno', 'Remy', 'Iris'];
@@ -25,8 +21,43 @@ const MAX_ITERATIONS = 4;
 const MAX_ACTIONS = 8;
 const MAX_FILE_CHARS = 3500;
 const MAX_TOTAL_CHARS = 14000;
+const MAX_FINISHED_AGENTS = 20;
+const MAX_SHELL_OUTPUT = 1024 * 512;
+const IS_WIN = process.platform === 'win32';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function lineStartOffset(text, line) {
+  const skipped = text.split('\n').slice(0, Math.max(0, line - 1));
+  return skipped.length ? skipped.join('\n').length + 1 : 0;
+}
+
+function sanitizedShellEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/_API_KEY$/i.test(k) || k === 'BRIDGE_TOKEN') continue;
+    env[k] = v;
+  }
+  env.CI = '1';
+  return env;
+}
+
+function killShellTree(child) {
+  if (!child.pid) return;
+  if (IS_WIN) {
+    try {
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => { try { child.kill('SIGKILL'); } catch { /* ignore */ } });
+    } catch {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
+}
 
 export class AgentPeer {
   constructor(room, { id, name, color, provider, model, task, mode = 'agent', speed = 'balanced' }) {
@@ -42,6 +73,7 @@ export class AgentPeer {
     this.state = 'queued';
     this.error = null;
     this.alive = true;
+    this.abort = new AbortController();
 
     this.doc = new Y.Doc();
     this.awareness = new Awareness(this.doc);
@@ -66,6 +98,7 @@ export class AgentPeer {
   }
 
   setCursor(file, index) {
+    if (!this.alive) return;
     const ytext = this.doc.getText(`file:${file}`);
     if (!ytext) return;
     const pos = Y.createRelativePositionFromTypeIndex(ytext, Math.max(0, Math.min(index, ytext.length)));
@@ -97,9 +130,11 @@ export class AgentPeer {
   }
 
   async approve(action) {
+    if (!this.alive) throw new Error('agent stopped');
     if (this.room.approvalPolicy === 'auto') return true;
     this.status('waiting for approval…');
     const ok = await this.room.requestApproval(this.id, this.name, this.color, action);
+    if (!this.alive) throw new Error('agent stopped');
     if (!ok) throw new Error('action denied by user');
     return ok;
   }
@@ -109,8 +144,9 @@ export class AgentPeer {
     this.status('planning…');
     this.action('turn-start', this.task?.slice(0, 60) || 'task', { label: this.task });
 
-    const history = this.room.chatHistory(10)
+    const history = this.room.log
       .filter((m) => m.type === 'chat')
+      .slice(-10)
       .map((m) => `${m.role === 'ai' ? 'AI' : m.author}: ${m.text}`)
       .join('\n');
 
@@ -123,12 +159,14 @@ export class AgentPeer {
       for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
         if (!this.alive) break;
         const raw = await this.chat(conversation);
+        if (!this.alive) break;
         const parsed = parseJson(raw);
         if (!parsed) {
           this.say(raw?.trim() || '(no response)');
           break;
         }
         if (parsed.say) this.say(String(parsed.say));
+        if (this.mode === 'ask') break; // hard-enforce read-only Ask mode
         const actions = Array.isArray(parsed.actions) ? parsed.actions.slice(0, MAX_ACTIONS) : [];
         if (!actions.length) break;
 
@@ -139,23 +177,36 @@ export class AgentPeer {
           const r = await this.runAction(a).catch((e) => ({ tool: a?.tool, path: a?.path, error: e.message }));
           results.push(r);
         }
+        if (!this.alive) break;
         const needsFollowUp = results.some((r) => r.error || r.followUp);
         if (!needsFollowUp || iter === MAX_ITERATIONS - 1) break;
+        conversation.push({ role: 'assistant', content: raw });
         conversation.push({
           role: 'user',
           content: `Tool results:\n${JSON.stringify(results, null, 2)}\n\nContinue if needed (same JSON format). If the task is complete, reply with {"say": "...", "actions": []}.`,
         });
       }
-      this.state = 'done';
-      this.action('turn-end', '', { label: 'done' });
+      if (!this.alive) {
+        this.state = 'stopped';
+        this.action('turn-end', '', { label: 'stopped' });
+      } else {
+        this.state = 'done';
+        this.action('turn-end', '', { label: 'done' });
+      }
     } catch (e) {
-      this.state = 'error';
-      this.error = e.message;
-      this.say(`I hit a problem: ${e.message}`);
-      this.action('turn-error', '', { label: e.message });
+      if (!this.alive) {
+        this.state = 'stopped';
+        this.action('turn-end', '', { label: 'stopped' });
+      } else {
+        this.state = 'error';
+        this.error = e.message;
+        this.say(`I hit a problem: ${e.message}`);
+        this.action('turn-error', '', { label: e.message });
+      }
     }
 
-    this.status(this.state === 'error' ? 'failed' : 'done');
+    this.status(this.state === 'error' ? 'failed' : this.state === 'stopped' ? 'stopped' : 'done');
+    pruneFinishedAgents(this.room);
     this.room.onAgentFinished(this);
   }
 
@@ -169,6 +220,7 @@ export class AgentPeer {
     if (r.provider !== this.provider) {
       this.status(`routed to ${r.provider}`);
       this.provider = r.provider;
+      this.model = undefined;
     }
     return r.text;
   }
@@ -195,15 +247,16 @@ export class AgentPeer {
 
   // ---------- tools ----------
   async runAction(a) {
-    const tool = String(a.tool || '');
-    const p = String(a.path || '').replace(/^\/+/, '');
-    if (p.includes('..')) return { tool, path: p, error: 'invalid path' };
+    if (!this.alive) return { tool: a?.tool, path: a?.path, error: 'agent stopped' };
+    const tool = String(a?.tool || '');
+    const p = String(a?.path || '').trim().replace(/^\/+/, '');
+    const needsPath = ['write_file', 'create_file', 'edit_file', 'delete_file', 'read_file', 'run_file', 'open_file', 'set_cursor', 'insert_at_cursor', 'annotate'].includes(tool);
+    if ((needsPath && !isValidPath(p)) || (p && !isValidPath(p))) return { tool, path: p, error: 'invalid path' };
 
     if (tool === 'write_file' || tool === 'create_file') {
       const content = String(a.content ?? '');
       if (content.length > 20000) return { tool, path: p, error: 'content too large (max 20k)' };
       if (!this.room.filePaths().includes(p)) this.room.createFile(p);
-      const ytext = this.doc.getText(`file:${p}`);
       this.syncFromRoom();
       await this.typeWrite(p, content);
       this.action('write_file', p, { bytes: content.length });
@@ -211,6 +264,7 @@ export class AgentPeer {
     }
 
     if (tool === 'edit_file') {
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
       const find = String(a.find ?? '');
       const replace = String(a.replace ?? '');
       if (!find) return { tool, path: p, error: 'empty find string' };
@@ -229,7 +283,9 @@ export class AgentPeer {
     }
 
     if (tool === 'delete_file') {
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
       await this.approve({ kind: 'delete_file', path: p });
+      if (!this.alive) return { tool, path: p, error: 'agent stopped' };
       this.syncFromRoom();
       this.room.deleteFile(p);
       this.action('delete_file', p);
@@ -237,61 +293,84 @@ export class AgentPeer {
     }
 
     if (tool === 'read_file') {
-      return { tool, path: p, ok: true, content: this.room.fileText(p).slice(0, MAX_FILE_CHARS) };
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
+      return { tool, path: p, ok: true, content: this.room.fileText(p).slice(0, MAX_FILE_CHARS), followUp: true };
     }
 
     if (tool === 'list_files') {
-      return { tool, path: p, ok: true, files: this.room.filePaths() };
+      return { tool, path: p, ok: true, files: this.room.filePaths(), followUp: true };
     }
 
     if (tool === 'run_file') {
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
       const language = languageFor(p);
-      if (!language || language === 'html') return { tool, path: p, error: 'only javascript/python files can run' };
+      if (!language || language === 'html') {
+        return { tool, path: p, error: 'only javascript/python/c/c++/perl/rust files can run' };
+      }
       this.status(`running ${p}`);
       const r = await runCode({ language, path: p, files: this.room.filesSnapshot() });
+      if (!this.alive) return { tool, path: p, error: 'agent stopped' };
       this.broadcastExec(p, r);
       this.action('run_file', p, { bytes: (r.output || '').length });
-      return { tool, path: p, ok: r.ok, output: (r.output || '(no output)').slice(0, 1500), followUp: true };
+      return {
+        tool, path: p, ok: r.ok, timedOut: !!r.timedOut,
+        output: (r.output || '(no output)').slice(0, 1500),
+        followUp: true,
+      };
     }
 
     if (tool === 'run_command') {
-      const cmd = String(a.cmd || a.command || '');
+      const cmd = String(a.cmd || a.command || '').trim();
       if (!cmd) return { tool, error: 'empty command' };
       await this.approve({ kind: 'run_command', cmd });
+      if (!this.alive) return { tool, error: 'agent stopped' };
       this.status(`$ ${cmd.slice(0, 40)}`);
       const r = await this.runShell(cmd);
+      if (!this.alive) return { tool, error: 'agent stopped' };
       this.action('run_command', '', { label: cmd.slice(0, 60), bytes: (r.output || '').length });
       return { tool, ok: r.ok, output: (r.output || '').slice(0, 1500), followUp: true };
     }
 
     if (tool === 'local_exec') {
-      const cmd = String(a.cmd || a.command || '');
+      const cmd = String(a.cmd || a.command || '').trim();
+      if (!cmd) return { tool, error: 'empty command' };
+      if (!this.room.bridge) {
+        return { tool, error: 'no local bridge connected — run `npm run bridge` on your machine' };
+      }
       await this.approve({ kind: 'local_exec', cmd });
-      if (!this.room.bridge) return { tool, error: 'no local bridge connected — run `npm run bridge` on your machine' };
+      if (!this.alive) return { tool, error: 'agent stopped' };
       const r = await this.room.bridgeCall('exec', { cmd, cwd: a.cwd || '' });
+      if (!this.alive) return { tool, error: 'agent stopped' };
       this.action('local_exec', '', { label: cmd.slice(0, 60) });
-      return { tool, ok: r.ok, output: String(r.output || '').slice(0, 1500), followUp: true };
+      return {
+        tool, ok: r.ok,
+        output: String(r.output || '').slice(0, 1500),
+        ...(r.error ? { error: String(r.error) } : {}),
+        followUp: true,
+      };
     }
 
     // ---------- IDE control ----------
     if (tool === 'open_file') {
       if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
-      this.ide('open_file', { path: p, line: Number(a.line) || 1 });
-      this.setCursor(p, this.room.fileText(p).split('\n').slice(0, Math.max(0, (Number(a.line) || 1) - 1)).join('\n').length);
-      this.action('open_file', p, { line: Number(a.line) || 1 });
+      const line = Math.max(1, Number(a.line) || 1);
+      this.ide('open_file', { path: p, line });
+      this.setCursor(p, lineStartOffset(this.room.fileText(p), line));
+      this.action('open_file', p, { line });
       return { tool, path: p, ok: true };
     }
 
     if (tool === 'set_cursor') {
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
       const line = Math.max(1, Number(a.line) || 1);
-      const text = this.room.fileText(p);
-      const idx = text.split('\n').slice(0, line - 1).join('\n').length;
+      const idx = lineStartOffset(this.room.fileText(p), line);
       this.setCursor(p, idx);
       this.ide('focus', { path: p, line });
       return { tool, path: p, ok: true, line };
     }
 
     if (tool === 'insert_at_cursor') {
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
       this.syncFromRoom();
       const ytext = this.doc.getText(`file:${p}`);
       const at = Math.max(0, Math.min(Number(a.index) || 0, ytext.length));
@@ -303,11 +382,13 @@ export class AgentPeer {
     }
 
     if (tool === 'terminal') {
-      const cmd = String(a.cmd || a.command || '');
+      const cmd = String(a.cmd || a.command || '').trim();
       if (!cmd) return { tool, error: 'empty command' };
       await this.approve({ kind: 'terminal', cmd });
+      if (!this.alive) return { tool, error: 'agent stopped' };
       this.status(`$ ${cmd.slice(0, 40)}`);
       const r = await this.runShell(cmd);
+      if (!this.alive) return { tool, error: 'agent stopped' };
       this.ide('terminal', { cmd, output: (r.output || '').slice(0, 4000) });
       this.action('run_command', '', { label: cmd.slice(0, 60) });
       return { tool, ok: r.ok, output: (r.output || '').slice(0, 1500), followUp: true };
@@ -320,6 +401,7 @@ export class AgentPeer {
     }
 
     if (tool === 'annotate') {
+      if (!this.room.filePaths().includes(p)) return { tool, path: p, error: 'file not found' };
       const line = Math.max(1, Number(a.line) || 1);
       const text = String(a.text || '').slice(0, 240);
       this.room.annotate(this.id, this.name, this.color, p, line, text);
@@ -342,14 +424,23 @@ export class AgentPeer {
       const query = String(a.query || '');
       const replace = String(a.replace ?? '');
       if (!query) return { tool, error: 'empty query' };
-      const files = a.path ? [String(a.path)] : this.room.filePaths();
+      this.syncFromRoom();
+      const existing = this.room.filePaths();
+      let files = existing;
+      if (a.path) {
+        const clean = String(a.path).trim().replace(/^\/+/, '');
+        if (!isValidPath(clean) || !existing.includes(clean)) return { tool, path: clean, error: 'file not found' };
+        files = [clean];
+      }
       let changed = 0;
       for (const f of files) {
-        const cur = this.room.fileText(f);
-        if (!cur.includes(query)) continue;
-        this.syncFromRoom();
         const ytext = this.doc.getText(`file:${f}`);
+        const cur = ytext.toString();
+        if (!cur.includes(query)) continue;
         const next = cur.split(query).join(replace);
+        if (next.length > 20_000) {
+          return { tool, path: f, error: 'expanded content too large (max 20k chars)' };
+        }
         this.doc.transact(() => {
           if (ytext.length) ytext.delete(0, ytext.length);
           ytext.insert(0, next);
@@ -363,7 +454,7 @@ export class AgentPeer {
     return { tool, path: p, error: `unknown tool: ${tool}` };
   }
 
-  // Type the file in so humans can watch the agent work (speed-aware).
+  // Type the file in so humans can watch the agent work (speed-aware, Unicode code points).
   async typeWrite(p, content) {
     const ytext = this.doc.getText(`file:${p}`);
     const existing = ytext.toString();
@@ -372,51 +463,89 @@ export class AgentPeer {
     const pace = this.speed === 'deliberate' ? [22, 70] : this.speed === 'fast' ? [160, 4] : [48, 22];
     const size = pace[0];
     const delay = pace[1];
+    const chars = Array.from(content);
     let pos = 0;
-    for (let i = 0; i < content.length; i += size) {
+    for (let i = 0; i < chars.length; i += size) {
       if (!this.alive) return;
-      const chunk = content.slice(i, i + size);
+      const chunk = chars.slice(i, i + size).join('');
       this.doc.transact(() => ytext.insert(pos, chunk));
       pos += chunk.length;
       this.setCursor(p, pos);
-      if (i + size < content.length) await sleep(delay);
+      if (i + size < chars.length) await sleep(delay);
     }
     this.setCursor(p, pos);
   }
 
-  async runShell(cmd) {
+  runShell(cmd) {
     const dir = this.room.workspaceDir();
-    try {
-      const { stdout, stderr } = await execAsync(cmd, {
+    return new Promise((resolve) => {
+      const shellCmd = IS_WIN ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
+      const shellArgs = IS_WIN ? ['/d', '/s', '/c', cmd] : ['-c', cmd];
+      const child = spawn(shellCmd, shellArgs, {
         cwd: dir,
-        timeout: 15_000,
-        maxBuffer: 1024 * 512,
-        shell: '/bin/sh',
-        env: { ...process.env, CI: '1' },
+        env: sanitizedShellEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: !IS_WIN,
+        windowsHide: true,
       });
-      return { ok: true, output: `${stdout}${stderr}`.trim() };
-    } catch (e) {
-      return { ok: false, output: `${e.stdout || ''}${e.stderr || ''}${e.message}`.trim() };
-    }
+      const chunks = [];
+      let totalBytes = 0;
+      let done = false;
+      const push = (d) => {
+        if (totalBytes >= MAX_SHELL_OUTPUT) return;
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+        const rem = MAX_SHELL_OUTPUT - totalBytes;
+        chunks.push(buf.length > rem ? buf.subarray(0, rem) : buf);
+        totalBytes += Math.min(buf.length, rem);
+      };
+      child.stdout.on('data', push);
+      child.stderr.on('data', push);
+      const finish = (ok, extra = '') => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.abort.signal.removeEventListener('abort', onAbort);
+        const output = (Buffer.concat(chunks).toString('utf8') + extra).trim();
+        resolve({ ok, output });
+      };
+      const onAbort = () => {
+        killShellTree(child);
+        finish(false, '\n[agent stopped]');
+      };
+      if (this.abort.signal.aborted) {
+        onAbort();
+        return;
+      }
+      this.abort.signal.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        killShellTree(child);
+        finish(false, '\n[timed out after 15s]');
+      }, 15_000);
+      timer.unref?.();
+      child.on('error', (e) => finish(false, `\n${e.message}`));
+      child.on('close', (code) => finish(code === 0, code === 0 ? '' : `\nexit ${code ?? 'unknown'}`));
+    });
   }
 
   broadcastExec(p, r) {
+    const timedOut = !!r.timedOut;
     const e = this.room.appendLog({
-      type: 'exec', actor: 'ai', path: p, ok: r.ok,
+      type: 'exec', actor: 'ai', path: p, ok: r.ok, timedOut,
       output: (r.output || '').slice(0, 8000), durationMs: r.durationMs,
     });
     this.room.broadcastJson({
       t: 'exec',
-      msg: { id: e.id, ts: e.ts, type: 'exec', actor: 'ai', path: p, ok: r.ok, output: e.output, durationMs: r.durationMs },
+      msg: { id: e.id, ts: e.ts, type: 'exec', actor: 'ai', path: p, ok: r.ok, timedOut, output: e.output, durationMs: r.durationMs },
     });
   }
 
   destroy() {
     this.alive = false;
+    this.state = 'stopped';
+    try { this.abort.abort(); } catch { /* ignore */ }
+    this.room.cancelApprovalsFor(this.id);
     try {
-      this.awareness.setLocalStateField('user', null);
-      this.awareness.setLocalStateField('cursor', null);
-      this.room.broadcastAwareness(this.awareness, [this.awareness.clientID]);
+      removeAwarenessStates(this.awareness, [this.awareness.clientID], 'server');
       this.awareness.destroy();
       this.doc.destroy();
     } catch { /* ignore */ }
@@ -425,11 +554,29 @@ export class AgentPeer {
 
 // ---------- room helpers ----------
 
-export function spawnAgent(room, { task, provider, model, name, color, mode = 'agent' }) {
+function pruneFinishedAgents(room) {
+  const finished = [];
+  for (const [id, a] of room.agents) {
+    if (a.state === 'done' || a.state === 'error' || a.state === 'stopped') {
+      finished.push(id);
+    }
+  }
+  while (finished.length > MAX_FINISHED_AGENTS) {
+    const oldId = finished.shift();
+    const old = room.agents.get(oldId);
+    if (old) {
+      old.destroy();
+      room.agents.delete(oldId);
+    }
+  }
+}
+
+export function spawnAgent(room, { task, provider, model, name, color, mode = 'agent', speed = 'balanced' }) {
+  pruneFinishedAgents(room);
   const id = `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   const agentName = name || `${AGENT_NAMES[room.agents.size % AGENT_NAMES.length]}`;
   const agentColor = color || AGENT_COLORS[room.agents.size % AGENT_COLORS.length];
-  const agent = new AgentPeer(room, { id, name: agentName, color: agentColor, provider, model, task, mode });
+  const agent = new AgentPeer(room, { id, name: agentName, color: agentColor, provider, model, task, mode, speed });
   room.agents.set(id, agent);
   room.sendPresence();
   setImmediate(() => agent.run());
@@ -447,6 +594,7 @@ export function stopAgent(room, id) {
   if (!agent) return false;
   agent.destroy();
   room.agents.delete(id);
+  room.onAgentFinished(agent);
   room.sendPresence();
   return true;
 }
@@ -454,6 +602,7 @@ export function stopAgent(room, id) {
 export function stopAllAgents(room) {
   for (const a of room.agents.values()) a.destroy();
   room.agents.clear();
+  room.onAgentFinished(null);
   room.sendPresence();
 }
 
@@ -461,7 +610,7 @@ export function stopAllAgents(room) {
 
 const SYSTEM_PROMPT = `You are an autonomous coding agent working inside a real-time collaborative IDE. Humans can see your cursor and watch your edits appear live, so work in small, deliberate steps.
 
-You share a small workspace. You can read every file (provided below), rewrite files, apply exact string edits, list files, delete files, run JavaScript/Python in a sandbox, and run shell commands.
+You share a small workspace. You can read every file (provided below), rewrite files, apply exact string edits, list files, delete files, run JavaScript/Python/C/C++/Perl/Rust in a sandbox, and run shell commands.
 
 Reply with ONLY a JSON object — no markdown, no code fences, no commentary outside the JSON:
 {"say": "<one short sentence telling the human what you are doing>", "actions": [{"tool": "write_file", "path": "app.js", "content": "<full new content>"}]}
@@ -472,7 +621,7 @@ Tools:
 - read_file {path} — contents are already in your context, so you rarely need this.
 - list_files {} — list workspace files.
 - delete_file {path} — remove a file.
-- run_file {path} — execute a JavaScript or Python file in the sandbox.
+- run_file {path} — execute a JavaScript, Python, C, C++, Perl, or Rust file in the sandbox.
 - run_command {cmd} — run a shell command inside the workspace sandbox (15s timeout).
 - local_exec {cmd, cwd} — run a command on the human's own machine through the local bridge (only if connected).
 - open_file {path, line} — open a file in the human's editor.
@@ -500,40 +649,39 @@ Reply with ONLY a JSON object — no markdown, no code fences:
 {"say": "<your full answer>", "actions": []}`;
 
 export function parseJson(raw) {
-  if (!raw) return null;
-  const start = raw.indexOf('{');
-  if (start === -1) return null;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < raw.length; i++) {
-    const c = raw[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === '\\') esc = true;
-      else if (c === '"') inStr = false;
-    } else if (c === '"') inStr = true;
-    else if (c === '{') depth++;
-    else if (c === '}') {
-      depth--;
-      if (depth === 0) {
-        try { return JSON.parse(raw.slice(start, i + 1)); } catch { return null; }
+  if (!raw || typeof raw !== 'string') return null;
+  let searchFrom = 0;
+  while (searchFrom < raw.length) {
+    const start = raw.indexOf('{', searchFrom);
+    if (start === -1) return null;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let matched = false;
+    for (let i = start; i < raw.length; i++) {
+      const c = raw[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+      } else if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          matched = true;
+          try {
+            const parsed = JSON.parse(raw.slice(start, i + 1));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+          } catch { /* retry next '{' */ }
+          break;
+        }
       }
     }
+    searchFrom = start + 1;
+    if (!matched && searchFrom >= raw.length) return null;
   }
   return null;
-}
-
-export function workspaceDir(room) {
-  const dir = path.join(process.cwd(), 'data', 'workspaces', room.name);
-  fs.mkdirSync(dir, { recursive: true });
-  for (const p of room.filePaths()) {
-    const full = path.join(dir, p);
-    if (!full.startsWith(dir)) continue;
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, room.fileText(p));
-  }
-  return dir;
 }
 
 export { sleep };

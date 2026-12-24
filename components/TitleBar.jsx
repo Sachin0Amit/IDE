@@ -105,11 +105,11 @@ export default function TitleBar({
       </div>
 
       <div className="tb-right">
-        <button className={`icon-btn ${layout.agent ? 'on' : ''}`} title="Toggle Agent panel (Ctrl+Shift+A)" onClick={() => onToggle('agent')}><IconSidebarRight /></button>
-        <button className={`icon-btn ${layout.sidebar ? 'on' : ''}`} title="Toggle Primary Side Bar (Ctrl+B)" onClick={() => onToggle('sidebar')}><IconSidebar /></button>
-        <button className={`icon-btn ${layout.panel ? 'on' : ''}`} title="Toggle Panel (Ctrl+J)" onClick={() => onToggle('panel')}><IconPanel /></button>
-        <button className={`icon-btn ${zen ? 'on' : ''}`} title="Zen mode (Ctrl+K Z)" onClick={onZen}><span style={{ fontSize: 13 }}>⌘</span></button>
-        <button className="icon-btn" title="More actions…" onClick={onKebab}><IconKebab /></button>
+        <button className={`icon-btn ${layout.agent ? 'on' : ''}`} title="Toggle Agent panel (Ctrl+Shift+A)" aria-label="Toggle Agent panel" onClick={() => onToggle('agent')}><IconSidebarRight /></button>
+        <button className={`icon-btn ${layout.sidebar ? 'on' : ''}`} title="Toggle Primary Side Bar (Ctrl+B)" aria-label="Toggle Primary Side Bar" onClick={() => onToggle('sidebar')}><IconSidebar /></button>
+        <button className={`icon-btn ${layout.panel ? 'on' : ''}`} title="Toggle Panel (Ctrl+J)" aria-label="Toggle Panel" onClick={() => onToggle('panel')}><IconPanel /></button>
+        <button className={`icon-btn ${zen ? 'on' : ''}`} title="Zen mode (Ctrl+K Z)" aria-label="Toggle Zen mode" onClick={onZen}><span style={{ fontSize: 13 }}>⌘</span></button>
+        <button className="icon-btn" title="More actions…" aria-label="More actions" onClick={onKebab}><IconKebab /></button>
       </div>
     </header>
   );

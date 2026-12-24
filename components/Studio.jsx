@@ -1,8 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as Y from 'yjs';
 import { useRoom } from '../lib/useRoom';
-import { useLiveEdits, usePeerCursors, peersByFile } from '../lib/collab';
+import { useLiveEdits, peersByFile } from '../lib/collab';
 import { undo, redo } from '@codemirror/commands';
 import { openSearchPanel } from '@codemirror/search';
 import Editor from './Editor';
@@ -23,7 +24,7 @@ import AIHub from './AIHub';
 import Approval from './Approval';
 import AgentLanes from './AgentLanes';
 import LoginDialog from './LoginDialog';
-import VoicePanel, { VoiceJoinButton } from './VoicePanel';
+import VoicePanel from './VoicePanel';
 import CommandPalette from './CommandPalette';
 import StatusBar from './StatusBar';
 import TitleBar from './TitleBar';
@@ -66,10 +67,15 @@ const DEFAULT_SETTINGS = {
 
 function getUser() {
   if (typeof window === 'undefined') return { name: 'Ada', color: COLORS[0] };
-  let name = sessionStorage.getItem('cs-name');
-  if (!name) {
+  let name = '';
+  try {
+    name = sessionStorage.getItem('cs-name') || '';
+    if (!name) {
+      name = NAMES[Math.floor(Math.random() * NAMES.length)];
+      sessionStorage.setItem('cs-name', name);
+    }
+  } catch {
     name = NAMES[Math.floor(Math.random() * NAMES.length)];
-    sessionStorage.setItem('cs-name', name);
   }
   const color = COLORS[[...name].reduce((a, c) => a + c.charCodeAt(0), 0) % COLORS.length];
   return { name, color };
@@ -81,13 +87,31 @@ function getRoomName() {
   return p ? p.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) : 'studio';
 }
 
+function clampInt(val, min, max, fallback) {
+  const n = Math.trunc(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 function loadSettings() {
   if (typeof window === 'undefined') return DEFAULT_SETTINGS;
   try {
     const raw = localStorage.getItem('cloudstudio.settings');
-    return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return DEFAULT_SETTINGS;
+    const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    merged.tabSize = clampInt(merged.tabSize, 1, 16, DEFAULT_SETTINGS.tabSize);
+    merged.fontSize = clampInt(merged.fontSize, 10, 24, DEFAULT_SETTINGS.fontSize);
+    merged.maxAgents = clampInt(merged.maxAgents, 1, 8, DEFAULT_SETTINGS.maxAgents);
+    return merged;
   } catch { return DEFAULT_SETTINGS; }
 }
+
+const BRACE_EXTS = new Set([
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'css', 'scss', 'json',
+  'c', 'cpp', 'cc', 'cxx', 'h', 'hpp', 'java', 'rs', 'go',
+]);
 
 export default function Studio() {
   // The workbench depends on browser state (session user, localStorage
@@ -97,7 +121,6 @@ export default function Studio() {
   useEffect(() => { setMounted(true); }, []);
   const [guest] = useState(() => (typeof window === 'undefined' ? { name: 'Ada', color: COLORS[0] } : getUser()));
   const [account, setAccount] = useState(null);
-  const [authChecked, setAuthChecked] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const user = account ? { name: account.username, color: account.color } : guest;
   const [roomName] = useState(() => getRoomName());
@@ -108,9 +131,9 @@ export default function Studio() {
   // across rooms and reloads; everyone else stays a guest.
   useEffect(() => {
     fetch('/api/auth/me')
-      .then((r) => r.json())
-      .then((d) => { if (d.user) setAccount(d.user); setAuthChecked(true); })
-      .catch(() => setAuthChecked(true));
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d?.user) setAccount(d.user); })
+      .catch(() => { /* ignore */ });
   }, []);
 
   // ---------- settings ----------
@@ -124,13 +147,17 @@ export default function Studio() {
     root.dataset.scale = settings.uiScale || 'normal';
     root.dataset.focus = settings.focusRing ? 'visible' : 'default';
     root.dataset.cursors = settings.cursorLabels ? 'always' : 'hover';
-    // keep the server in sync with the room's agent policy
+  }, [settings]);
+
+  // keep the server in sync with the room's agent policy
+  useEffect(() => {
     fetch('/api/ai/policy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ policy: settings.approvalPolicy }),
+      body: JSON.stringify({ room: roomName, policy: settings.approvalPolicy }),
     }).catch(() => { /* ignore */ });
-  }, [settings.theme, settings.reduceMotion, settings.highContrast, settings.uiScale, settings.focusRing, settings.cursorLabels, settings.approvalPolicy]);
+  }, [roomName, settings.approvalPolicy]);
+
   const setSetting = useCallback((key, value) => {
     setSettings((s) => ({ ...s, [key]: value }));
   }, []);
@@ -152,17 +179,18 @@ export default function Studio() {
   // ---------- editor groups ----------
   const [groups, setGroups] = useState([{ tabs: [], active: '' }]);
   const [activeGroup, setActiveGroup] = useState(0);
+  const safeActiveGroup = Math.min(activeGroup, Math.max(0, groups.length - 1));
   const activeGroupRef = useRef(0);
-  activeGroupRef.current = activeGroup;
+  activeGroupRef.current = safeActiveGroup;
   const groupsRef = useRef(groups);
   groupsRef.current = groups;
 
-  // ---------- editor state ----------
-  const [cursor, setCursor] = useState({ line: 1, col: 1 });
-  const [selection, setSelection] = useState(null);
-  const [symbols, setSymbols] = useState([]);
-  const symbolsRef = useRef([]);
-  symbolsRef.current = symbols;
+  useEffect(() => {
+    if (activeGroup >= groups.length) setActiveGroup(Math.max(0, groups.length - 1));
+  }, [groups.length, activeGroup]);
+
+  // ---------- editor state (per group) ----------
+  const [groupMeta, setGroupMeta] = useState({});
   const [currentContent, setCurrentContent] = useState({});
   const currentRef = useRef({});
   currentRef.current = currentContent;
@@ -173,46 +201,164 @@ export default function Studio() {
   const [checking, setChecking] = useState(false);
   const [review, setReview] = useState(null);
   const [selectedDiffId, setSelectedDiffId] = useState('');
-  const [createSignal, setCreateSignal] = useState(0);
+  const [createSignal, setCreateSignal] = useState(null);
   const [renameRequest, setRenameRequest] = useState(null);
   const [baselineVersion, setBaselineVersion] = useState(0);
 
   const baselineRef = useRef({});
   const baselineInitRef = useRef(false);
+  const baselineFromCpRef = useRef(false);
   const preTurnRef = useRef(null);
+  const prevBusyRef = useRef(false);
+  const reviewArmedRef = useRef(false);
   const viewsRef = useRef(new Map());
+  const termSeqRef = useRef(0);
+  const seenIdeIdsRef = useRef(new Set());
+  const seenNoticeIdsRef = useRef(new Set());
+  const lastFollowPosRef = useRef('');
+  const jumpTimerRef = useRef(null);
+  const followTimerRef = useRef(null);
+  const checkAbortRef = useRef(null);
+  const resizeCleanupRef = useRef(null);
+  const hadTerminalEventsRef = useRef(false);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const activePath = groups[activeGroup]?.active || '';
+  const activePath = groups[safeActiveGroup]?.active || '';
   const activePathRef = useRef('');
   activePathRef.current = activePath;
+  const activeFilePath = activePath && !activePath.startsWith('~') ? activePath : '';
+
+  const activeMeta = groupMeta[safeActiveGroup];
+  const isMetaValid = !!(activeFilePath && activeMeta && activeMeta.path === activeFilePath);
+  const cursor = isMetaValid ? (activeMeta.cursor || { line: 1, col: 1 }) : { line: 1, col: 1 };
+  const selection = isMetaValid ? (activeMeta.selection || null) : null;
+  const symbols = isMetaValid ? (activeMeta.symbols || []) : [];
+
+  useEffect(() => {
+    room.setFilePresence(activeFilePath);
+  }, [activeFilePath, room.setFilePresence]);
+
+  useEffect(() => () => {
+    if (jumpTimerRef.current) { clearTimeout(jumpTimerRef.current); jumpTimerRef.current = null; }
+    if (followTimerRef.current) { clearTimeout(followTimerRef.current); followTimerRef.current = null; }
+    if (checkAbortRef.current) { checkAbortRef.current.abort(); checkAbortRef.current = null; }
+    if (resizeCleanupRef.current) { resizeCleanupRef.current(); resizeCleanupRef.current = null; }
+  }, []);
 
   // ---------- live collaboration ----------
   const live = useLiveEdits({
-    doc: room.doc.current,
+    doc: room.docState,
     files: room.files,
     peers: room.peers,
   });
-  const activeFilePath = activePath && !activePath.startsWith('~') ? activePath : '';
-  const peerCursors = usePeerCursors(room.awareness.current, room.doc.current, activeFilePath);
+
+  // Compute remote cursors for every file so split editor panes each show their own file's cursors.
+  const [cursorsByFile, setCursorsByFile] = useState({});
+  useEffect(() => {
+    const awareness = room.awarenessState;
+    const doc = room.docState;
+    if (!awareness || !doc) { setCursorsByFile({}); return undefined; }
+    let timer = null;
+
+    const compute = () => {
+      const byFile = {};
+      const states = awareness.getStates();
+      for (const [cid, st] of states) {
+        if (cid === awareness.clientID) continue;
+        if (!st?.user || !st.file || st.file.startsWith('~')) continue;
+        let index = null;
+        const head = st.cursor?.head || st.cursor?.anchor;
+        if (head) {
+          try {
+            const abs = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(head), doc);
+            if (abs) index = abs.index;
+          } catch { /* position from unknown doc */ }
+        }
+        let line = null;
+        if (index != null) {
+          try {
+            const text = doc.getText(`file:${st.file}`).toString().slice(0, index);
+            line = text.split('\n').length;
+          } catch { /* ignore */ }
+        }
+        (byFile[st.file] ||= []).push({
+          clientId: cid, name: st.user.name, color: st.user.color,
+          ai: !!st.user.ai, file: st.file, line, index,
+        });
+      }
+      for (const list of Object.values(byFile)) {
+        list.sort((a, b) => (a.ai ? 1 : 0) - (b.ai ? 1 : 0));
+      }
+      setCursorsByFile(byFile);
+    };
+
+    const schedule = () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = null; compute(); }, 110);
+    };
+
+    awareness.on('change', schedule);
+    doc.on('update', schedule);
+    compute();
+    return () => {
+      awareness.off('change', schedule);
+      doc.off('update', schedule);
+      if (timer) clearTimeout(timer);
+    };
+  }, [room.awarenessState, room.docState]);
+
+  const peerCursors = activeFilePath ? (cursorsByFile[activeFilePath] || []) : [];
+  const allPeerCursors = useMemo(() => Object.values(cursorsByFile).flat(), [cursorsByFile]);
+
+  const annotationsByFile = useMemo(() => {
+    const now = Date.now();
+    const map = {};
+    for (const a of room.annotations || []) {
+      if (!a?.path || now - (a.ts || 0) >= 120000) continue;
+      (map[a.path] ||= []).push(a);
+    }
+    return map;
+  }, [room.annotations]);
+
   const filePeers = useMemo(
-    () => peersByFile(room.peers, room.awareness.current?.clientID),
-    [room.peers, room.awareness.current]
+    () => peersByFile(room.peers, room.awarenessState?.clientID),
+    [room.peers, room.awarenessState]
   );
   const [followingId, setFollowingId] = useState(null);
   const [terminalFeed, setTerminalFeed] = useState([]);
   const agentBusy = room.aiAgents.some((a) => a.state === 'working');
+  const agentBusyRef = useRef(false);
+  agentBusyRef.current = agentBusy;
+
+  useEffect(() => {
+    if (room.terminalEvents.some((e) => e?.clear)) {
+      setTerminalFeed([]);
+      return;
+    }
+    if (room.terminalEvents.length > 0) {
+      hadTerminalEventsRef.current = true;
+    } else if (hadTerminalEventsRef.current) {
+      hadTerminalEventsRef.current = false;
+      setTerminalFeed([]);
+    }
+  }, [room.terminalEvents]);
 
   const activeLang = useMemo(() => {
     if (!activePath || activePath.startsWith('~')) return '';
     const ext = activePath.split('.').pop().toLowerCase();
-    return { js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', ts: 'TypeScript', tsx: 'TypeScript', jsx: 'JavaScript React', py: 'Python', html: 'HTML', htm: 'HTML', css: 'CSS', scss: 'SCSS', json: 'JSON', md: 'Markdown', yml: 'YAML', yaml: 'YAML' }[ext] || (ext ? ext.toUpperCase() : '');
+    return {
+      js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', ts: 'TypeScript', tsx: 'TypeScript React',
+      jsx: 'JavaScript React', py: 'Python', rs: 'Rust', c: 'C', cpp: 'C++', cc: 'C++', cxx: 'C++',
+      h: 'C/C++ Header', hpp: 'C++ Header', java: 'Java', pl: 'Perl', go: 'Go', sh: 'Shell', bash: 'Shell',
+      html: 'HTML', htm: 'HTML', css: 'CSS', scss: 'SCSS', json: 'JSON', md: 'Markdown', markdown: 'Markdown',
+      yml: 'YAML', yaml: 'YAML', sql: 'SQL', xml: 'XML', svg: 'SVG', toml: 'TOML', ini: 'INI', txt: 'Plain Text',
+    }[ext] || (ext ? ext.toUpperCase() : '');
   }, [activePath]);
 
   // ---------- content tracking ----------
   useEffect(() => {
-    const doc = room.doc.current;
+    const doc = room.docState;
     if (!doc) return undefined;
     const update = () => {
       const out = {};
@@ -238,27 +384,44 @@ export default function Studio() {
       filesMap.unobserve(onFilesChanged);
       for (const t of ytexts.values()) t.unobserve(update);
     };
-  }, [room.doc, room.files]);
+  }, [room.docState, room.files]);
 
-  // baseline = last checkpoint (or first-seen contents when no checkpoint yet)
+  // baseline = last checkpoint (or first-seen contents when no checkpoint yet).
+  // If baseline was initialized before hello checkpoints arrived, re-baseline once.
   useEffect(() => {
-    if (baselineInitRef.current || room.files.length === 0 || Object.keys(currentContent).length === 0) return;
+    if (room.files.length === 0 || Object.keys(currentContent).length === 0) return;
     const cps = room.checkpoints;
     if (cps && cps.length) {
-      baselineRef.current = { ...(cps[cps.length - 1].files || {}) };
-    } else {
-      baselineRef.current = { ...currentContent };
+      if (!baselineFromCpRef.current) {
+        baselineRef.current = { ...(cps[cps.length - 1].files || {}) };
+        baselineInitRef.current = true;
+        baselineFromCpRef.current = true;
+        setBaselineVersion((v) => v + 1);
+      }
+      return;
     }
-    baselineInitRef.current = true;
-    setBaselineVersion((v) => v + 1);
+    if (!baselineInitRef.current) {
+      baselineRef.current = { ...currentContent };
+      baselineInitRef.current = true;
+      setBaselineVersion((v) => v + 1);
+    }
   }, [room.files, room.checkpoints, currentContent]);
 
-  const dirtySet = useMemo(
-    () => new Set(room.files.filter((p) => (baselineRef.current[p] ?? null) !== (currentContent[p] ?? null))),
+  const dirtySet = useMemo(() => {
+    const paths = new Set([...Object.keys(baselineRef.current), ...room.files]);
+    const fileSet = new Set(room.files);
+    const out = new Set();
+    for (const p of paths) {
+      const base = Object.prototype.hasOwnProperty.call(baselineRef.current, p) ? baselineRef.current[p] : null;
+      const cur = fileSet.has(p) ? (currentContent[p] ?? '') : null;
+      if (base !== cur) out.add(p);
+    }
+    return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [room.files, currentContent, baselineVersion]
-  );
+  }, [room.files, currentContent, baselineVersion]);
   const dirtyCount = dirtySet.size;
+  const dirtyCountRef = useRef(dirtyCount);
+  dirtyCountRef.current = dirtyCount;
 
   // ---------- tabs ----------
   const openFile = useCallback((p, groupIdx) => {
@@ -273,23 +436,26 @@ export default function Studio() {
       return next;
     });
     if (g !== activeGroupRef.current) setActiveGroup(g);
-    if (!p.startsWith('~')) room.setFilePresence(p);
-  }, [room]);
+  }, []);
 
-  const closeTab = useCallback((p, groupIdx) => {
+  const closeTab = useCallback((p, groupIdx, allGroups = false) => {
+    if (!p) return;
     const g = groupIdx ?? activeGroupRef.current;
-    let next = groupsRef.current.map((grp) => {
-      const tabs = grp.tabs.filter((t) => t !== p);
-      let active = grp.active;
-      if (active === p) {
+    setGroups((gs) => {
+      let next = gs.map((grp, i) => {
+        if (!allGroups && i !== g) return grp;
         const idx = grp.tabs.indexOf(p);
-        active = tabs[Math.min(idx, tabs.length - 1)] || '';
-      }
-      return { ...grp, tabs, active };
+        if (idx === -1) return grp;
+        const tabs = grp.tabs.filter((t) => t !== p);
+        let active = grp.active;
+        if (active === p) {
+          active = tabs[Math.min(idx, tabs.length - 1)] || '';
+        }
+        return { ...grp, tabs, active };
+      });
+      next = next.filter((grp, i) => i === 0 || grp.tabs.length > 0 || (!allGroups && i !== g));
+      return next;
     });
-    if (g > 0 && next[g] && next[g].tabs.length === 0) next = next.filter((_, i) => i !== g);
-    setGroups(next);
-    if (activeGroupRef.current >= next.length) setActiveGroup(next.length - 1);
   }, []);
 
   const moveTab = useCallback((from, to, groupIdx) => {
@@ -305,15 +471,16 @@ export default function Studio() {
 
   const splitEditor = useCallback(() => {
     setGroups((gs) => {
+      const cur = activePathRef.current;
       if (gs.length >= 2) {
-        const next = gs.map((g) => ({ ...g }));
-        if (!next[1].tabs.includes(activePathRef.current) && activePathRef.current) {
-          next[1].tabs.push(activePathRef.current);
+        const next = gs.map((g) => ({ ...g, tabs: [...g.tabs] }));
+        if (cur && !next[1].tabs.includes(cur)) {
+          next[1].tabs.push(cur);
         }
-        next[1].active = activePathRef.current || next[1].active;
+        next[1].active = cur || next[1].active;
         return next;
       }
-      return [...gs, { tabs: activePathRef.current ? [activePathRef.current] : [], active: activePathRef.current }];
+      return [...gs, { tabs: cur ? [cur] : [], active: cur }];
     });
     setActiveGroup(1);
   }, []);
@@ -323,7 +490,10 @@ export default function Studio() {
     if (p) openFile(p, g);
   }, [openFile]);
 
-  const activeViewFor = useCallback((g, p) => viewsRef.current.get(`${g}:${p}`) || viewsRef.current.get(`0:${p}`) || viewsRef.current.get(p), []);
+  const activeViewFor = useCallback((g, p) => {
+    const candidates = [viewsRef.current.get(`${g}:${p}`), viewsRef.current.get(`0:${p}`), viewsRef.current.get(p)];
+    return candidates.find((v) => v && !v.isDestroyed) || null;
+  }, []);
 
   // auto-open the first file
   useEffect(() => {
@@ -335,47 +505,57 @@ export default function Studio() {
 
   // ---------- agent review (Antigravity artifacts) ----------
   useEffect(() => {
-    if (agentBusy || !preTurnRef.current) return undefined;
+    if (prevBusyRef.current && !agentBusy && preTurnRef.current) {
+      reviewArmedRef.current = true;
+    }
+    prevBusyRef.current = agentBusy;
+    if (!reviewArmedRef.current || agentBusy || !preTurnRef.current) return undefined;
     const t = setTimeout(() => {
+      reviewArmedRef.current = false;
       const before = preTurnRef.current;
       if (!before) return;
       preTurnRef.current = null;
-      const changed = room.files.filter((p) => (before[p] ?? '') !== (currentRef.current[p] ?? ''));
+      const allPaths = new Set([...Object.keys(before), ...room.files]);
+      const fileSet = new Set(room.files);
+      const changed = [];
       const stats = {};
-      for (const p of changed) {
-        const lines = diffLines(before[p] ?? '', currentRef.current[p] ?? '');
-        stats[p] = {
-          added: lines.filter((l) => l.kind === 'add').length,
-          removed: lines.filter((l) => l.kind === 'del').length,
-        };
+      for (const p of allPaths) {
+        const prevVal = Object.prototype.hasOwnProperty.call(before, p) ? before[p] : null;
+        const curVal = fileSet.has(p) ? (currentRef.current[p] ?? '') : null;
+        if (prevVal === curVal) continue;
+        changed.push(p);
+        if (prevVal !== null && curVal !== null) {
+          const lines = diffLines(prevVal, curVal);
+          stats[p] = {
+            added: lines.filter((l) => l.kind === 'add').length,
+            removed: lines.filter((l) => l.kind === 'del').length,
+          };
+        } else if (curVal !== null) {
+          stats[p] = { added: curVal === '' ? 0 : curVal.split('\n').length, removed: 0 };
+        } else {
+          stats[p] = { added: 0, removed: prevVal === '' ? 0 : prevVal.split('\n').length };
+        }
       }
       setReview({ files: changed, stats, before });
-      if (changed.length) {
+      if (changed.length > 0) {
         setPanelOpen(true);
         setPanelTab('review');
+        notif.notify('Agent finished — its edits await review in the panel.', { severity: 'ai' });
       }
     }, 1500);
     return () => clearTimeout(t);
-  }, [agentBusy, room.files]);
-
-  const prevBusyRef = useRef(false);
-  useEffect(() => {
-    if (prevBusyRef.current && !agentBusy) {
-      notif.notify('Agent finished — its edits await review in the panel.', { severity: 'ai' });
-    }
-    prevBusyRef.current = agentBusy;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentBusy]);
+  }, [agentBusy, room.files]);
 
   const revertFile = useCallback((p) => {
     const doc = room.doc.current;
     if (!doc || !review) return;
-    const old = review.before[p];
-    if (old === undefined) {
+    const old = Object.prototype.hasOwnProperty.call(review.before, p) ? review.before[p] : null;
+    if (old == null) {
       room.deleteFile(p);
-      closeTab(p);
+      closeTab(p, undefined, true);
     } else {
-      room.writeFile(p, old);
+      room.restoreFile(p, old);
     }
     setReview((r) => (r ? { ...r, files: r.files.filter((f) => f !== p) } : null));
   }, [review, room, closeTab]);
@@ -383,28 +563,45 @@ export default function Studio() {
   // ---------- run / check / save ----------
   const checkProblems = useCallback(async (p) => {
     if (!p || p.startsWith('~')) return;
+    if (checkAbortRef.current) checkAbortRef.current.abort();
+    const ac = new AbortController();
+    checkAbortRef.current = ac;
     setChecking(true);
     try {
       const res = await fetch('/api/check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ room: roomName, path: p }),
+        signal: ac.signal,
       });
+      if (!res.ok) throw new Error(`check failed (${res.status})`);
       const data = await res.json();
-      setProblems(data.problems || []);
-    } catch { /* ignore */ }
-    setChecking(false);
-  }, [roomName]);
+      if (checkAbortRef.current === ac) setProblems(data.problems || []);
+    } catch (e) {
+      if (e?.name !== 'AbortError') notif.notify(`Problem check failed: ${e.message}`, { severity: 'warn' });
+    } finally {
+      if (checkAbortRef.current === ac) {
+        checkAbortRef.current = null;
+        setChecking(false);
+      }
+    }
+  }, [roomName, notif]);
 
   const checkAll = useCallback(async () => {
+    if (checkAbortRef.current) checkAbortRef.current.abort();
+    const ac = new AbortController();
+    checkAbortRef.current = ac;
     setChecking(true);
     try {
       const res = await fetch('/api/check-all', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ room: roomName }),
+        signal: ac.signal,
       });
+      if (!res.ok) throw new Error(`check failed (${res.status})`);
       const data = await res.json();
+      if (checkAbortRef.current !== ac) return;
       setProblems(data.problems || []);
       if ((data.problems || []).length) {
         setPanelOpen(true);
@@ -412,43 +609,65 @@ export default function Studio() {
       } else {
         notif.notify(`No problems found in ${data.checked} files.`);
       }
-    } catch { /* ignore */ }
-    setChecking(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomName]);
+    } catch (e) {
+      if (e?.name !== 'AbortError') notif.notify(`Problem check failed: ${e.message}`, { severity: 'warn' });
+    } finally {
+      if (checkAbortRef.current === ac) {
+        checkAbortRef.current = null;
+        setChecking(false);
+      }
+    }
+  }, [roomName, notif]);
 
   const run = useCallback(async (p) => {
     const path = p || activePathRef.current;
     if (!path || path.startsWith('~')) return;
     setPanelOpen(true);
     setPanelTab('output');
-    const r = await room.runFile(path);
-    const ok = r && r.ok;
-    notif.notify(ok ? `Ran ${path} (${r.durationMs}ms)` : `Run failed: ${path}`, {
-      severity: ok ? 'info' : 'error',
-      actions: [{ label: 'Show Output', onClick: () => { setPanelOpen(true); setPanelTab('output'); } }],
-    });
-    if (path === activePathRef.current) checkProblems(path);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room, checkProblems]);
+    try {
+      const r = await room.runFile(path);
+      const ok = !!(r && r.ok && !r.error);
+      notif.notify(ok ? `Ran ${path} (${r.durationMs}ms)` : `Run failed: ${path}${r?.error ? ` — ${r.error}` : ''}`, {
+        severity: ok ? 'info' : 'error',
+        actions: [{ label: 'Show Output', onClick: () => { setPanelOpen(true); setPanelTab('output'); } }],
+      });
+      if (path === activePathRef.current) checkProblems(path);
+    } catch (e) {
+      notif.notify(`Run error for ${path}: ${e.message}`, { severity: 'error' });
+    }
+  }, [room, checkProblems, notif]);
 
   const saveCheckpointNow = useCallback(async (label, silent = false) => {
     const name = label || `checkpoint ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-    await room.saveCheckpoint(name);
-    baselineRef.current = { ...currentRef.current };
-    setBaselineVersion((v) => v + 1);
-    if (!silent) notif.notify(`Checkpoint saved — “${name}”. Restore it from Source Control or Timeline.`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room]);
+    const snap = { ...currentRef.current };
+    try {
+      const res = await room.saveCheckpoint(name);
+      if (!res || res.ok === false || res.error) {
+        notif.notify(`Checkpoint failed: ${res?.error || 'server rejected save'}`, { severity: 'error' });
+        return false;
+      }
+      baselineRef.current = snap;
+      baselineFromCpRef.current = true;
+      setBaselineVersion((v) => v + 1);
+      if (!silent) notif.notify(`Checkpoint saved — “${name}”. Restore it from Source Control or Timeline.`);
+      return true;
+    } catch (e) {
+      notif.notify(`Checkpoint failed: ${e.message}`, { severity: 'error' });
+      return false;
+    }
+  }, [room, notif]);
+
+  const saveCheckpointRef = useRef(saveCheckpointNow);
+  saveCheckpointRef.current = saveCheckpointNow;
 
   // auto-save
   useEffect(() => {
     if (!settings.autoSave) return undefined;
     const iv = setInterval(() => {
-      if (dirtySet.size > 0) saveCheckpointNow('auto-save', true);
+      if (dirtyCountRef.current > 0) saveCheckpointRef.current?.('auto-save', true);
     }, 120_000);
     return () => clearInterval(iv);
-  }, [settings.autoSave, dirtySet.size, saveCheckpointNow]);
+  }, [settings.autoSave]);
 
   const copyLink = useCallback(async () => {
     const url = `${location.origin}/?room=${encodeURIComponent(roomName)}`;
@@ -461,6 +680,7 @@ export default function Studio() {
   }, [roomName, notif]);
 
   const downloadFile = useCallback((p) => {
+    if (!p || p.startsWith('~')) return;
     const blob = new Blob([currentRef.current[p] ?? ''], { type: 'text/plain' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -471,59 +691,87 @@ export default function Studio() {
 
   const runTerminalCmd = useCallback(async (cmd) => {
     try {
+      setPanelOpen(true);
+      setPanelTab('terminal');
       const res = await fetch('/api/terminal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ room: roomName, cmd }),
+        body: JSON.stringify({ room: roomName, cmd, name: user.name }),
       });
+      if (!res.ok) throw new Error(`terminal failed (${res.status})`);
       const data = await res.json();
-      notif.notify(`${data.output || '(no output)'}`.slice(0, 300));
+      if (data.clear) setTerminalFeed([]);
+      if (data.output) notif.notify(`${data.output}`.slice(0, 240));
     } catch (e) {
       notif.notify(`terminal error: ${e.message}`, { severity: 'error' });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomName]);
+  }, [roomName, user.name, notif]);
 
   // ---------- editor actions ----------
   const focusEditor = useCallback((g = activeGroupRef.current, p = activePathRef.current) => {
     const v = activeViewFor(g, p);
-    v?.focus();
-    return v;
+    if (v && !v.isDestroyed) {
+      v.focus();
+      return v;
+    }
+    return null;
   }, [activeViewFor]);
 
   const jumpToLine = useCallback((p, line) => {
     if (!p || p.startsWith('~')) return;
+    const ln = Number.isFinite(Number(line)) ? Math.trunc(Number(line)) : 1;
     openFile(p);
-    setTimeout(() => {
-      const view = activeViewFor(activeGroupRef.current, p) || viewsRef.current.get(`0:${p}`);
-      if (view) {
-        const l = view.state.doc.line(Math.min(Math.max(1, line), view.state.doc.lines));
+    if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+    jumpTimerRef.current = setTimeout(() => {
+      jumpTimerRef.current = null;
+      const view = activeViewFor(activeGroupRef.current, p);
+      if (view && !view.isDestroyed) {
+        const l = view.state.doc.line(Math.min(Math.max(1, ln), view.state.doc.lines));
         view.dispatch({ selection: { anchor: l.from }, scrollIntoView: true });
         view.focus();
       }
     }, 280);
   }, [openFile, activeViewFor]);
 
-  // Agents can drive the IDE itself: open files, focus lines, push terminal
-  // output, switch panels and pin callouts — exactly like a user action.
+  // Surface agent `notify` tool messages as workbench toast notifications.
   useEffect(() => {
-    const last = room.ideActions[room.ideActions.length - 1];
-    if (!last) return;
-    const { tool, args = {}, color, name } = last;
-    if (tool === 'open_file') {
-      openFile(args.path);
-      if (settingsRef.current?.autoFollow && args.line) {
-        setTimeout(() => jumpToLine(args.path, args.line), 120);
+    for (const n of room.agentNotices) {
+      if (!n?.id || seenNoticeIdsRef.current.has(n.id)) continue;
+      seenNoticeIdsRef.current.add(n.id);
+      if (n.text) {
+        notif.notify(n.name ? `${n.name}: ${n.text}` : n.text, { severity: 'ai' });
       }
-    } else if (tool === 'focus') {
-      jumpToLine(args.path, args.line || 1);
-    } else if (tool === 'open_panel') {
-      setPanelOpen(true);
-      setPanelTab(['live', 'terminal', 'output', 'problems', 'diff', 'replay'].includes(args.tab) ? args.tab : 'live');
-    } else if (tool === 'terminal') {
-      setPanelOpen(true);
-      setPanelTab('terminal');
-      setTerminalFeed((f) => [...f, { kind: 'cmd', text: args.cmd }, { kind: 'out', text: args.output || '(no output)' }].slice(-40));
+    }
+  }, [room.agentNotices, notif]);
+
+  // Agents can drive the IDE itself: open files, focus lines, push terminal
+  // output, switch panels and pin callouts — process every unseen action.
+  useEffect(() => {
+    for (const act of room.ideActions) {
+      if (!act?.id || seenIdeIdsRef.current.has(act.id)) continue;
+      seenIdeIdsRef.current.add(act.id);
+      const { tool, args = {} } = act;
+      if (tool === 'open_file' && args.path) {
+        if (!settingsRef.current?.autoFollow) continue;
+        if (args.line) jumpToLine(args.path, args.line);
+        else openFile(args.path);
+      } else if (tool === 'focus' && args.path) {
+        if (!settingsRef.current?.autoFollow) continue;
+        jumpToLine(args.path, args.line || 1);
+      } else if (tool === 'open_panel') {
+        setPanelOpen(true);
+        setPanelTab(['live', 'terminal', 'output', 'problems', 'review', 'diff', 'replay'].includes(args.tab) ? args.tab : 'live');
+      } else if (tool === 'terminal') {
+        setPanelOpen(true);
+        setPanelTab('terminal');
+        const cmdId = ++termSeqRef.current;
+        const outId = ++termSeqRef.current;
+        setTerminalFeed((f) => [
+          ...f,
+          { id: cmdId, kind: 'cmd', text: args.cmd },
+          { id: outId, kind: 'out', text: args.output || '(no output)' },
+        ].slice(-40));
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room.ideActions]);
@@ -533,16 +781,28 @@ export default function Studio() {
     viewsRef.current.set(p, view);
   }, []);
 
+  const onEditorDispose = useCallback((p, view, g) => {
+    if (viewsRef.current.get(`${g}:${p}`) === view) viewsRef.current.delete(`${g}:${p}`);
+    if (viewsRef.current.get(p) === view) viewsRef.current.delete(p);
+  }, []);
+
   // Follow a peer: open their file and put our cursor on their line.
   const followPeer = useCallback((peer) => {
-    if (!peer) { setFollowingId(null); return; }
+    if (followTimerRef.current) { clearTimeout(followTimerRef.current); followTimerRef.current = null; }
+    if (!peer) {
+      setFollowingId(null);
+      lastFollowPosRef.current = '';
+      return;
+    }
     setFollowingId(peer.clientId);
     if (peer.file) {
+      const target = Number.isFinite(Number(peer.line)) ? Math.trunc(Number(peer.line)) : 1;
+      lastFollowPosRef.current = `${peer.file}:${target}`;
       openFile(peer.file);
-      const target = peer.line || 1;
-      setTimeout(() => {
-        const view = activeViewFor(activeGroupRef.current, peer.file) || viewsRef.current.get(`0:${peer.file}`);
-        if (view) {
+      followTimerRef.current = setTimeout(() => {
+        followTimerRef.current = null;
+        const view = activeViewFor(activeGroupRef.current, peer.file);
+        if (view && !view.isDestroyed) {
           const l = view.state.doc.line(Math.min(Math.max(1, target), view.state.doc.lines));
           view.dispatch({ selection: { anchor: l.from }, scrollIntoView: true });
           view.focus();
@@ -551,28 +811,81 @@ export default function Studio() {
     }
   }, [openFile, activeViewFor]);
 
+  // Continuously follow the selected peer across file switches and cursor moves.
+  useEffect(() => {
+    if (followingId == null) return;
+    const peer = room.peers.find((p) => p.clientId === followingId);
+    if (!peer) {
+      if (followTimerRef.current) { clearTimeout(followTimerRef.current); followTimerRef.current = null; }
+      setFollowingId(null);
+      lastFollowPosRef.current = '';
+      notif.notify('Stopped following — peer left the room.');
+      return;
+    }
+    const cursorMatch = allPeerCursors.find((c) => c.clientId === followingId);
+    const targetFile = peer.file;
+    const targetLine = cursorMatch?.line || 0;
+    if (!targetFile) return;
+    const key = `${targetFile}:${targetLine}`;
+    if (key === lastFollowPosRef.current) return;
+    const fileChanged = !lastFollowPosRef.current.startsWith(`${targetFile}:`);
+    lastFollowPosRef.current = key;
+    if (fileChanged) {
+      openFile(targetFile);
+    }
+    if (targetLine > 0) {
+      if (followTimerRef.current) clearTimeout(followTimerRef.current);
+      followTimerRef.current = setTimeout(() => {
+        followTimerRef.current = null;
+        const view = activeViewFor(activeGroupRef.current, targetFile);
+        if (view && !view.isDestroyed) {
+          const l = view.state.doc.line(Math.min(Math.max(1, targetLine), view.state.doc.lines));
+          view.dispatch({ selection: { anchor: l.from }, scrollIntoView: true });
+        }
+      }, fileChanged ? 280 : 0);
+    }
+  }, [followingId, room.peers, allPeerCursors, openFile, activeViewFor, notif]);
+
   const onEditorCursor = useCallback((info, g, p) => {
-    if (g === activeGroupRef.current && p === activePathRef.current) setCursor(info);
+    if (!p || p.startsWith('~') || p !== (groupsRef.current[g]?.active || '')) return;
+    setGroupMeta((prev) => {
+      const cur = prev[g]?.path === p ? prev[g] : { path: p };
+      return { ...prev, [g]: { ...cur, path: p, cursor: info } };
+    });
   }, []);
 
   const onEditorSelection = useCallback((sel, g, p) => {
-    if (g === activeGroupRef.current && p === activePathRef.current) setSelection(sel);
+    if (!p || p.startsWith('~') || p !== (groupsRef.current[g]?.active || '')) return;
+    setGroupMeta((prev) => {
+      const cur = prev[g]?.path === p ? prev[g] : { path: p };
+      return { ...prev, [g]: { ...cur, path: p, selection: sel } };
+    });
   }, []);
 
-  const onEditorSymbols = useCallback((syms, p) => {
-    if (p === activePathRef.current) setSymbols(syms);
+  const onEditorSymbols = useCallback((syms, p, gi) => {
+    const g = gi ?? activeGroupRef.current;
+    if (!p || p.startsWith('~') || p !== (groupsRef.current[g]?.active || '')) return;
+    setGroupMeta((prev) => {
+      const cur = prev[g]?.path === p ? prev[g] : { path: p };
+      return { ...prev, [g]: { ...cur, path: p, symbols: syms } };
+    });
   }, []);
 
   const formatDocument = useCallback((p) => {
     const path = p || activePathRef.current;
     if (!path || path.startsWith('~')) return;
+    const ext = path.includes('.') ? path.split('.').pop().toLowerCase() : '';
+    if (!BRACE_EXTS.has(ext)) {
+      notif.notify(`Format skipped for ${path} — brace formatter does not support .${ext || 'txt'} files.`, { severity: 'warn' });
+      return;
+    }
     const src = currentRef.current[path];
     if (src == null) return;
-    const indent = settings.tabSize;
+    const indent = clampInt(settings.tabSize, 1, 16, 2);
     const out = [];
     let depth = 0;
     for (const rawLine of String(src).split('\n')) {
-      let line = rawLine.replace(/\s+$/, '');
+      const line = rawLine.replace(/\s+$/, '');
       const opens = (line.match(/[{[(]/g) || []).length;
       const closes = (line.match(/[}\])]/g) || []).length;
       const closesFirst = /^[\s]*[}\])]/.test(line);
@@ -581,52 +894,65 @@ export default function Studio() {
       depth = Math.max(0, depth + opens - closes);
     }
     room.writeFile(path, out.join('\n'));
-    notif.notify(`Formatted ${path} (re-indented, ${settings.tabSize} spaces).`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    notif.notify(`Formatted ${path} (re-indented, ${indent} spaces).`);
   }, [room, settings.tabSize, notif]);
 
   // ---------- chat / agent ----------
+  const spawnAgentSafe = useCallback((text) => {
+    if (room.aiAgents.filter((a) => a.state === 'working').length >= settings.maxAgents) {
+      notif.notify(`Agent limit reached (${settings.maxAgents}). Wait for one to finish or raise it in Settings.`);
+      return;
+    }
+    const capturedPreTurn = settings.agentMode === 'agent' && !preTurnRef.current;
+    if (capturedPreTurn) preTurnRef.current = { ...currentRef.current };
+    const active = room.aiConfig?.active || {};
+    Promise.resolve(room.spawnAgent(text, {
+      provider: active.provider,
+      model: active.model,
+      mode: settings.agentMode,
+      speed: settings.actionSpeed,
+    })).then((res) => {
+      if (!res || res.ok === false || res.error || !res.agent) {
+        if (capturedPreTurn && !agentBusyRef.current) preTurnRef.current = null;
+        if (res?.error) notif.notify(`Agent failed to start: ${res.error}`, { severity: 'error' });
+      }
+    }).catch((e) => {
+      if (capturedPreTurn && !agentBusyRef.current) preTurnRef.current = null;
+      notif.notify(`Agent failed to start: ${e.message}`, { severity: 'error' });
+    });
+  }, [room, settings.agentMode, settings.actionSpeed, settings.maxAgents, notif]);
+
   const onSend = useCallback((text, reply) => {
     room.sendChat(text);
-    if (reply) {
-      if (settings.agentMode === 'agent') preTurnRef.current = { ...currentRef.current };
-      const active = room.aiConfig?.active || {};
-      room.spawnAgent(text, {
-        provider: active.provider,
-        model: active.model,
-        mode: settings.agentMode,
-        speed: settings.actionSpeed,
-      });
-    }
-  }, [room, settings.agentMode]);
+    if (reply) spawnAgentSafe(text);
+  }, [room, spawnAgentSafe]);
 
   // ---------- replace all (search view) ----------
   const writeFullFile = useCallback((p, content) => {
     room.writeFile(p, content);
     notif.notify(`Replaced matches in ${p}.`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room, notif]);
 
   // ---------- SCM helpers ----------
   const discardFile = useCallback((p) => {
-    const base = baselineRef.current[p];
-    if (base === undefined) {
+    const hasBase = Object.prototype.hasOwnProperty.call(baselineRef.current, p);
+    if (!hasBase) {
       room.deleteFile(p);
-      closeTab(p);
+      closeTab(p, undefined, true);
       notif.notify(`Removed untracked file ${p}.`);
     } else {
-      room.writeFile(p, base);
+      room.restoreFile(p, baselineRef.current[p]);
       notif.notify(`Discarded changes in ${p}.`);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room, closeTab]);
+  }, [room, closeTab, notif]);
 
   const restoreCp = useCallback((cp) => {
+    if (!cp || !cp.files) return;
     room.restoreCheckpoint(cp);
-    baselineRef.current = { ...(cp.files || {}) };
+    baselineRef.current = { ...cp.files };
+    baselineFromCpRef.current = true;
     setBaselineVersion((v) => v + 1);
     notif.notify(`Workspace restored to “${cp.label}”.`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room, notif]);
 
   // ---------- file ops ----------
@@ -638,15 +964,83 @@ export default function Studio() {
 
   const deleteFile = useCallback((p) => {
     room.deleteFile(p);
-    setGroups((gs) => gs.map((g) => {
-      const tabs = g.tabs.filter((t) => t !== p);
-      let active = g.active;
-      if (active === p) active = tabs[Math.min(g.tabs.indexOf(p), tabs.length - 1)] || '';
-      return { ...g, tabs, active };
-    }));
+    closeTab(p, undefined, true);
     notif.notify(`Deleted ${p}.`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room, closeTab, notif]);
+
+  const deleteFolder = useCallback((prefix) => {
+    const targets = room.files.filter((p) => p.startsWith(`${prefix}/`));
+    if (!targets.length) return;
+    const targetSet = new Set(targets);
+    targets.forEach((p) => room.deleteFile(p));
+    setGroups((gs) => gs.map((g) => {
+      const tabs = g.tabs.filter((t) => !targetSet.has(t));
+      const active = targetSet.has(g.active) ? (tabs[0] || '') : g.active;
+      return { ...g, tabs, active };
+    }).filter((g, i) => i === 0 || g.tabs.length > 0));
+    notif.notify(`Deleted folder ${prefix} (${targets.length} file${targets.length === 1 ? '' : 's'}).`);
   }, [room, notif]);
+
+  const duplicateFile = useCallback((p) => {
+    const dot = p.lastIndexOf('.');
+    const slash = p.lastIndexOf('/');
+    const hasExt = dot > slash;
+    const stem = hasExt ? p.slice(0, dot) : p;
+    const ext = hasExt ? p.slice(dot) : '';
+    let copyPath = `${stem}.copy${ext}`;
+    let n = 2;
+    while (room.files.includes(copyPath)) {
+      copyPath = `${stem}.copy${n}${ext}`;
+      n += 1;
+    }
+    if (room.restoreFile(copyPath, currentRef.current[p] ?? '')) {
+      openFile(copyPath);
+      notif.notify(`Duplicated ${p} → ${copyPath}.`);
+    }
+  }, [room, openFile, notif]);
+
+  const importFiles = useCallback(async (fileList, prefix = '') => {
+    const list = [...(fileList || [])];
+    if (!list.length) return;
+    let imported = 0;
+    let skipped = 0;
+    let first = '';
+    for (const f of list) {
+      if (f.size > 200_000) { skipped += 1; continue; }
+      try {
+        const text = await f.text();
+        if (text.includes('\0')) { skipped += 1; continue; }
+        const rel = (f.webkitRelativePath || f.name).replace(/^\/+/, '');
+        const target = prefix ? `${prefix}/${rel}` : rel;
+        if (room.restoreFile(target, text)) {
+          if (!first) first = target;
+          imported += 1;
+        } else {
+          skipped += 1;
+        }
+      } catch {
+        skipped += 1;
+      }
+    }
+    if (first) openFile(first);
+    if (imported || skipped) {
+      notif.notify(
+        `Imported ${imported} file${imported === 1 ? '' : 's'}${skipped ? ` (${skipped} skipped — binary, >200 KB, or invalid path)` : ''}.`,
+        { severity: imported ? 'info' : 'warn' }
+      );
+    }
+  }, [room, openFile, notif]);
+
+  const handleAccount = useCallback(() => {
+    if (account) {
+      fetch('/api/auth/logout', { method: 'POST' }).then(() => {
+        notif.notify(`Signed out — you are now “${guest.name}”.`);
+        setAccount(null);
+      }).catch(() => {});
+    } else {
+      setLoginOpen(true);
+    }
+  }, [account, guest.name, notif]);
 
   const renameFile = useCallback((from, newName) => {
     const dir = from.includes('/') ? `${from.split('/').slice(0, -1).join('/')}/` : '';
@@ -658,10 +1052,12 @@ export default function Studio() {
         const active = g.active === from ? to : g.active;
         return { ...g, tabs, active };
       }));
-      const base = baselineRef.current[from];
-      if (base !== undefined) {
-        delete baselineRef.current[from];
-        baselineRef.current[to] = base;
+      if (activePathRef.current === from) room.setFilePresence(to);
+      if (Object.prototype.hasOwnProperty.call(baselineRef.current, from)) {
+        const nextBase = { ...baselineRef.current };
+        nextBase[to] = nextBase[from];
+        delete nextBase[from];
+        baselineRef.current = nextBase;
         setBaselineVersion((v) => v + 1);
       }
       notif.notify(`Renamed ${from} → ${to}.`);
@@ -671,21 +1067,41 @@ export default function Studio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room, notif]);
 
+  const copyPath = useCallback((p, notifyOk = true) => {
+    if (!navigator.clipboard?.writeText) {
+      notif.notify('Clipboard unavailable.', { severity: 'warn' });
+      return;
+    }
+    navigator.clipboard.writeText(p)
+      .then(() => { if (notifyOk) notif.notify(`Copied ${p}`); })
+      .catch(() => notif.notify('Clipboard permission denied.', { severity: 'warn' }));
+  }, [notif]);
+
   // ---------- context menus ----------
-  const fileCtxMenu = useCallback((e, p) => {
+  const fileCtxMenu = useCallback((e, p, isFolder = false) => {
     if (!p || p.startsWith('~')) return;
+    if (isFolder) {
+      ctx.open(e, [
+        { label: 'New File in Folder…', onClick: () => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal({ prefix: p, n: Date.now() }); } },
+        { sep: true },
+        { label: 'Copy Folder Path', onClick: () => copyPath(p) },
+        { sep: true },
+        { label: 'Delete Folder', danger: true, onClick: () => deleteFolder(p) },
+      ]);
+      return;
+    }
     ctx.open(e, [
       { label: 'Open', onClick: () => openFile(p) },
       { label: 'Open to the Side', icon: <IconSplit width={13} height={13} />, onClick: () => { if (groupsRef.current.length < 2) splitEditor(); openFile(p, 1); } },
       { sep: true },
       { label: 'Rename…', kbd: 'F2', onClick: () => { setActivityView('explorer'); setSidebarOpen(true); setRenameRequest({ path: p, n: Date.now() }); } },
+      { label: 'Duplicate', onClick: () => duplicateFile(p) },
       { label: 'Download', onClick: () => downloadFile(p) },
-      { label: 'Copy Path', onClick: () => { navigator.clipboard?.writeText(p); notif.notify(`Copied ${p}`); } },
+      { label: 'Copy Path', onClick: () => copyPath(p) },
       { sep: true },
       { label: 'Delete', danger: true, kbd: 'Del', onClick: () => deleteFile(p) },
     ]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx, openFile, splitEditor, downloadFile, deleteFile]);
+  }, [ctx, openFile, splitEditor, duplicateFile, downloadFile, deleteFile, deleteFolder, copyPath]);
 
   const tabCtxMenu = useCallback((e, p, g) => {
     const grp = groupsRef.current[g] || { tabs: [] };
@@ -697,11 +1113,10 @@ export default function Studio() {
       { sep: true },
       ...(p.startsWith('~') ? [] : [
         { label: 'Download', onClick: () => downloadFile(p) },
-        { label: 'Copy Path', onClick: () => navigator.clipboard?.writeText(p) },
+        { label: 'Copy Path', onClick: () => copyPath(p, false) },
       ]),
     ]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx, closeTab, downloadFile]);
+  }, [ctx, closeTab, downloadFile, copyPath]);
 
   const editorCtxMenu = useCallback((e) => {
     const p = activePathRef.current;
@@ -736,7 +1151,7 @@ export default function Studio() {
   // ---------- commands ----------
   const commands = useMemo(() => {
     const list = [
-      { id: 'file.new', category: 'File', title: 'File: New File…', kbd: 'Ctrl+N', icon: <IconFiles width={13} height={13} />, action: () => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal((n) => n + 1); } },
+      { id: 'file.new', category: 'File', title: 'File: New File…', kbd: 'Ctrl+N', icon: <IconFiles width={13} height={13} />, action: () => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal({ prefix: '', n: Date.now() }); } },
       { id: 'file.save', category: 'File', title: 'File: Save Checkpoint (Local History)', kbd: 'Ctrl+S', action: () => saveCheckpointNow() },
       { id: 'file.download', category: 'File', title: 'File: Download Active File', action: () => downloadFile(activePath) },
       { id: 'file.close', category: 'File', title: 'View: Close Editor', kbd: 'Alt+W', action: () => closeTab(activePath) },
@@ -908,36 +1323,60 @@ export default function Studio() {
   const chordRef = useRef(0);
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') {
-        if (palette) { e.preventDefault(); setPalette(null); return; }
-        if (zen) { e.preventDefault(); setZen(false); return; }
-        if (notifCenterOpen) { setNotifCenterOpen(false); return; }
-      }
+      const t = e.target;
+      const inInput = !!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || (t.isContentEditable && !t.closest?.('.cm-editor'))));
+      const inTerminal = !!t?.closest?.('.term');
+      const inSearch = !!t?.closest?.('.search-view');
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
 
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented || ctx.menu || loginOpen) return;
+        if (palette) { e.preventDefault(); setPalette(null); return; }
+        if (inInput || inTerminal) return;
+        if (zen) { e.preventDefault(); setZen(false); return; }
+        if (notifCenterOpen) { e.preventDefault(); setNotifCenterOpen(false); return; }
+        return;
+      }
+
       // Ctrl+K chord → Z (zen)
-      if (mod && !e.shiftKey && k === 'k') {
+      if (mod && !e.shiftKey && !e.altKey && k === 'k') {
+        if (inInput || inTerminal) return;
         e.preventDefault();
         chordRef.current = Date.now();
         return;
       }
-      if (chordRef.current && Date.now() - chordRef.current < 1600 && !mod && k === 'z') {
-        chordRef.current = 0;
-        e.preventDefault();
-        setZen((v) => !v);
-        return;
+      if (chordRef.current) {
+        const within = Date.now() - chordRef.current < 1600;
+        const isModOnly = e.key === 'Control' || e.key === 'Meta' || e.key === 'Shift' || e.key === 'Alt';
+        if (!isModOnly) {
+          chordRef.current = 0;
+          if (within && !mod && !e.altKey && k === 'z' && !inInput && !inTerminal) {
+            e.preventDefault();
+            setZen((v) => !v);
+            return;
+          }
+        }
       }
 
       if (e.key === 'F5') { e.preventDefault(); run(); return; }
       if (e.key === 'F8') { e.preventDefault(); setPanelOpen(true); setPanelTab('problems'); checkAll(); return; }
-      if (e.key === 'F2' && activePath && !activePath.startsWith('~')) { e.preventDefault(); setActivityView('explorer'); setSidebarOpen(true); setRenameRequest({ path: activePath, n: Date.now() }); return; }
-
-      if (!mod || e.altKey) {
-        if (e.altKey && k === 'z') { e.preventDefault(); setSetting('wordWrap', !settings.wordWrap); }
-        if (e.altKey && k === 'w' && activePath) { e.preventDefault(); closeTab(activePath); }
+      if (e.key === 'F2' && !inInput && !inTerminal && activePath && !activePath.startsWith('~')) {
+        e.preventDefault();
+        setActivityView('explorer');
+        setSidebarOpen(true);
+        setRenameRequest({ path: activePath, n: Date.now() });
         return;
       }
+
+      if (!mod) {
+        if (e.altKey && !inInput && !inTerminal) {
+          if (k === 'z') { e.preventDefault(); setSetting('wordWrap', !settings.wordWrap); }
+          if (k === 'w' && !inSearch && activePath) { e.preventDefault(); closeTab(activePath); }
+        }
+        return;
+      }
+      if (e.altKey) return;
 
       if (e.shiftKey) {
         if (k === 'p') { e.preventDefault(); e.stopPropagation(); setPalette('commands'); }
@@ -948,6 +1387,7 @@ export default function Studio() {
         else if (k === 'x') { e.preventDefault(); e.stopPropagation(); setActivityView('extensions'); setSidebarOpen(true); }
         else if (k === 'o') { e.preventDefault(); e.stopPropagation(); setPalette('symbols'); }
         else if (k === 'a') { e.preventDefault(); e.stopPropagation(); setAgentOpen((v) => !v); }
+        else if (k === '=' || k === '+' || e.code === 'Equal') { e.preventDefault(); e.stopPropagation(); setSetting('fontSize', Math.min(24, (settings.fontSize || 13) + 1)); }
         return;
       }
 
@@ -957,7 +1397,7 @@ export default function Studio() {
       else if (k === 'j') { e.preventDefault(); e.stopPropagation(); setPanelOpen((v) => !v); }
       else if (k === '`') { e.preventDefault(); e.stopPropagation(); setPanelOpen(true); setPanelTab('terminal'); }
       else if (k === 's') { e.preventDefault(); e.stopPropagation(); saveCheckpointNow(); }
-      else if (k === 'n') { e.preventDefault(); e.stopPropagation(); setActivityView('explorer'); setSidebarOpen(true); setCreateSignal((n) => n + 1); }
+      else if (k === 'n') { e.preventDefault(); e.stopPropagation(); setActivityView('explorer'); setSidebarOpen(true); setCreateSignal({ prefix: '', n: Date.now() }); }
       else if (k === ',') { e.preventDefault(); e.stopPropagation(); openFile('~settings'); }
       else if (k === '\\') { e.preventDefault(); e.stopPropagation(); splitEditor(); }
       else if (k === '=' || k === '+') { e.preventDefault(); e.stopPropagation(); setSetting('fontSize', Math.min(24, (settings.fontSize || 13) + 1)); }
@@ -966,7 +1406,7 @@ export default function Studio() {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [palette, zen, notifCenterOpen, run, checkAll, saveCheckpointNow, openFile, closeTab, splitEditor, setSetting, settings.wordWrap, settings.fontSize, activePath]);
+  }, [palette, zen, notifCenterOpen, loginOpen, ctx.menu, run, checkAll, saveCheckpointNow, openFile, closeTab, splitEditor, setSetting, settings.wordWrap, settings.fontSize, activePath]);
 
   // Ctrl+Tab / Ctrl+Shift+Tab: cycle tabs
   useEffect(() => {
@@ -989,7 +1429,11 @@ export default function Studio() {
   useEffect(() => {
     let last = 0;
     const onKey = (e) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const t = e.target;
+      const inInput = !!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || (t.isContentEditable && !t.closest?.('.cm-editor'))));
+      const inTerminal = !!t?.closest?.('.term');
+      if (palette || ctx.menu || loginOpen || notifCenterOpen || zen || inInput || inTerminal) return;
       const now = Date.now();
       if (now - last < 450 && room.aiAgents.some((a) => a.state === 'working')) {
         room.aiAgents.filter((a) => a.state === 'working').forEach((a) => room.stopAgent(a.id));
@@ -999,39 +1443,49 @@ export default function Studio() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [room.aiAgents, room.stopAgent, notif]);
+  }, [room.aiAgents, room.stopAgent, notif, palette, ctx.menu, loginOpen, notifCenterOpen, zen]);
 
   // ---------- resizers ----------
   const startPanelResize = useCallback((e) => {
+    if (panelMax) return;
     e.preventDefault();
+    if (resizeCleanupRef.current) resizeCleanupRef.current();
     const onMove = (ev) => {
       setPanelH(Math.min(Math.max(window.innerHeight - ev.clientY - 26, 80), window.innerHeight * 0.75));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-  }, []);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  }, [panelMax]);
 
   const startSidebarResize = useCallback((e) => {
     e.preventDefault();
+    if (resizeCleanupRef.current) resizeCleanupRef.current();
     const onMove = (ev) => {
       setSidebarW(Math.min(Math.max(ev.clientX - 48, 170), Math.min(520, window.innerWidth - 400)));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   }, []);
 
   // ---------- derived ----------
   const aiPeer = room.peers.find((p) => p.ai);
-  const openEditors = groups.flatMap((g, gi) => g.tabs.map((p) => ({ path: p, group: gi, activeGroup: activeGroup })));
-  const isHtml = activePath && (activePath.endsWith('.html') || activePath.endsWith('.htm'));
+  const openEditors = groups.flatMap((g, gi) => g.tabs.map((p) => ({ path: p, group: gi, activeGroup: safeActiveGroup })));
 
   const panelTabs = [
     ['live', 'Live', <IconSparkle key="lv" width={13} height={13} />],
@@ -1053,13 +1507,12 @@ export default function Studio() {
           active={activePath}
           symbols={activePath && !activePath.startsWith('~') ? symbols : []}
           roomName={roomName}
-          onOpen={(p) => openFile(p, activeGroup)}
-          onOpenToSide={(p) => { if (groups.length < 2) splitEditor(); openFile(p, 1); }}
+          onOpen={(p) => openFile(p, safeActiveGroup)}
           onCloseTab={(p, g) => closeTab(p, g)}
           onActivateGroup={activateGroup}
           onCreate={createFile}
-          onDelete={deleteFile}
           onRename={renameFile}
+          onImportFiles={importFiles}
           onJump={jumpToLine}
           onFileCtx={fileCtxMenu}
           filePeers={filePeers}
@@ -1072,7 +1525,7 @@ export default function Studio() {
           query={searchQuery}
           setQuery={setSearchQuery}
           content={currentContent}
-          onOpen={(p) => openFile(p, activeGroup)}
+          onOpen={(p) => openFile(p, safeActiveGroup)}
           onJump={jumpToLine}
           onWriteFile={writeFullFile}
         />
@@ -1087,7 +1540,7 @@ export default function Studio() {
           onDiff={(id) => { setSelectedDiffId(String(id)); setPanelOpen(true); setPanelTab('diff'); }}
           onDiscard={discardFile}
           onRestore={restoreCp}
-          onOpen={(p) => openFile(p, activeGroup)}
+          onOpen={(p) => openFile(p, safeActiveGroup)}
         />
       ) : null}
       {activityView === 'run' ? (
@@ -1114,9 +1567,21 @@ export default function Studio() {
 
   const renderGroup = (grp, gi) => {
     const active = grp.active;
+    const isReal = !!(active && !active.startsWith('~'));
     const showWelcome = grp.tabs.length === 0;
+    const gm = groupMeta[gi];
+    const gmValid = isReal && gm && gm.path === active;
+    const grpCursor = gmValid ? (gm.cursor || { line: 1, col: 1 }) : { line: 1, col: 1 };
+    const grpSymbols = gmValid ? (gm.symbols || []) : [];
+    const grpCursors = isReal ? (cursorsByFile[active] || []) : [];
+    const grpAnnotations = isReal ? (annotationsByFile[active] || []) : [];
     return (
-      <div className="editor-group" key={gi}>
+      <div
+        className="editor-group"
+        key={gi}
+        onMouseDownCapture={() => { if (activeGroupRef.current !== gi) setActiveGroup(gi); }}
+        onFocus={() => { if (activeGroupRef.current !== gi) setActiveGroup(gi); }}
+      >
         <TabBar
           tabs={grp.tabs}
           active={active}
@@ -1127,40 +1592,45 @@ export default function Studio() {
           onMove={(from, to) => moveTab(from, to, gi)}
           onSplit={splitEditor}
           onRun={() => run()}
-          onPreview={() => window.open(`/api/preview?room=${encodeURIComponent(roomName)}&path=${encodeURIComponent(active)}`, '_blank')}
+          onPreview={() => window.open(`/api/preview?room=${encodeURIComponent(roomName)}&path=${encodeURIComponent(active)}`, '_blank', 'noopener,noreferrer')}
           onTabCtx={(e, p) => tabCtxMenu(e, p, gi)}
-          isHtml={isHtml}
+          isHtml={!!active && (active.endsWith('.html') || active.endsWith('.htm'))}
         />
         <Breadcrumbs
           roomName={roomName}
           path={active}
-          symbols={symbols}
-          cursorLine={cursor.line}
+          symbols={grpSymbols}
+          cursorLine={grpCursor.line}
           onJump={jumpToLine}
+          onPickFile={() => setPalette('files')}
           files={room.files}
           presence={(
             <PresenceBar
-              cursors={peerCursors}
+              cursors={grpCursors}
               followingId={followingId}
               onFollow={followPeer}
-              onUnfollow={() => setFollowingId(null)}
+              onUnfollow={() => {
+                if (followTimerRef.current) { clearTimeout(followTimerRef.current); followTimerRef.current = null; }
+                setFollowingId(null);
+                lastFollowPosRef.current = '';
+              }}
             />
           )}
         />
-        <div className="editor-wrap" onContextMenu={(e) => { if (!active.startsWith('~')) { e.preventDefault(); editorCtxMenu(e); } }}>
+        <div className="editor-wrap" onContextMenu={(e) => { if (isReal) { e.preventDefault(); editorCtxMenu(e); } }}>
           {active === '~settings' ? (
             <SettingsEditor settings={settings} onSet={setSetting} aiConfig={room.aiConfig} onRefreshAI={room.refreshAI} />
           ) : active === '~welcome' ? (
             <WelcomeTab
               roomName={roomName}
               files={room.files}
-              onNewFile={() => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal((n) => n + 1); }}
+              onNewFile={() => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal({ prefix: '', n: Date.now() }); }}
               onOpenPalette={(m) => setPalette(m || 'files')}
               onRun={() => run()}
               onAgent={() => setAgentOpen(true)}
               onSettings={() => openFile('~settings')}
               onOpenFile={openFile}
-              peers={room.peers.filter((p) => p.clientId !== room.awareness.current?.clientID || p.ai)}
+              peers={room.peers.filter((p) => p.clientId !== room.awarenessState?.clientID || p.ai)}
               demoActive={room.demoActive}
               onToggleDemo={room.toggleDemo}
             />
@@ -1168,20 +1638,21 @@ export default function Studio() {
             <>
               <Editor
                 key={`${gi}-${active}`}
-                doc={room.doc.current}
-                awareness={room.awareness.current}
+                doc={room.docState}
+                awareness={room.awarenessState}
                 path={active}
                 settings={settings}
                 liveMark={live.marks[active]}
-                annotations={room.annotations.filter((a) => a.path === active && Date.now() - (a.ts || 0) < 120000)}
+                annotations={grpAnnotations}
                 onReady={(p, view) => onEditorReady(p, view, gi)}
+                onDispose={(p, view) => onEditorDispose(p, view, gi)}
                 onCursor={(c) => onEditorCursor(c, gi, active)}
                 onSelection={(s) => onEditorSelection(s, gi, active)}
-                onSymbols={(syms) => onEditorSymbols(syms, active)}
+                onSymbols={(syms) => onEditorSymbols(syms, active, gi)}
               />
               <EditingChip
                 typing={live.typing[active]}
-                cursors={peerCursors}
+                cursors={grpCursors}
                 agentBusy={agentBusy}
                 aiPeer={aiPeer}
                 activePath={active}
@@ -1191,13 +1662,13 @@ export default function Studio() {
             <WelcomeTab
               roomName={roomName}
               files={room.files}
-              onNewFile={() => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal((n) => n + 1); }}
+              onNewFile={() => { setActivityView('explorer'); setSidebarOpen(true); setCreateSignal({ prefix: '', n: Date.now() }); }}
               onOpenPalette={(m) => setPalette(m || 'files')}
               onRun={() => run()}
               onAgent={() => setAgentOpen(true)}
               onSettings={() => openFile('~settings')}
               onOpenFile={openFile}
-              peers={room.peers.filter((p) => p.clientId !== room.awareness.current?.clientID || p.ai)}
+              peers={room.peers.filter((p) => p.clientId !== room.awarenessState?.clientID || p.ai)}
               demoActive={room.demoActive}
               onToggleDemo={room.toggleDemo}
             />
@@ -1250,16 +1721,7 @@ export default function Studio() {
           onToggleAgent={() => setAgentOpen((v) => !v)}
           user={user}
           onSettings={() => openFile('~settings')}
-          onAccount={() => {
-            if (account) {
-              fetch('/api/auth/logout', { method: 'POST' }).then(() => {
-                notif.notify(`Signed out — you are now “${guest.name}”.`);
-                setAccount(null);
-              }).catch(() => {});
-            } else {
-              setLoginOpen(true);
-            }
-          }}
+          onAccount={handleAccount}
         />
 
         {sidebarOpen && !zen ? (
@@ -1273,17 +1735,19 @@ export default function Studio() {
           {room.aiAgents.length || aiPeer ? (
             <AgentLanes
               agents={room.aiAgents}
-              peers={room.peers}
+              peers={room.peers.map((p) => {
+                const match = allPeerCursors.find((c) => c.clientId === p.clientId);
+                return match?.line ? { ...p, line: match.line } : p;
+              })}
               onJump={(p, l) => jumpToLine(p, l)}
-              activePath={activePath}
             />
           ) : null}
           <div className="groups-row">
             {groups.map(renderGroup)}
           </div>
 
-          <div className="panel-resizer" onPointerDown={startPanelResize} style={{ display: panelOpen && !zen ? 'block' : 'none' }} />
-          <div className={`panel ${panelOpen ? '' : 'collapsed'}`} style={panelMax ? { height: '70vh' } : { height: panelH }}>
+          <div className="panel-resizer" onPointerDown={startPanelResize} style={{ display: panelOpen && !zen && !panelMax ? 'block' : 'none' }} />
+          <div className={`panel ${panelOpen ? '' : 'collapsed'}`} style={panelOpen ? { height: panelMax ? '70vh' : panelH } : undefined}>
             <div className="panel-bar">
               {panelTabs.map(([id, label, icon]) => (
                 <button
@@ -1304,27 +1768,25 @@ export default function Studio() {
                 <button className="icon-btn sm" title={panelOpen ? 'Close panel' : 'Open panel'} onClick={() => setPanelOpen((v) => !v)}>{panelOpen ? '✕' : '⌃'}</button>
               </div>
             </div>
-            {panelOpen ? (
-              <div className="panel-body">
-                {panelTabs.map(([id]) => (
-                  <div key={id} style={{ display: panelTab === id ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column' }}>
-                    {id === 'live' ? (
-                      <LivePanel events={live.events} agentActions={room.agentActions} onOpen={(p, l) => jumpToLine(p, l)} />
-                    ) : null}
-                    {id === 'terminal' ? <Terminal room={roomName} injected={terminalFeed} /> : null}
-                    {id === 'output' ? <div className="panel-scroll"><OutputPanel execs={room.execs} onRun={() => run()} activeFile={activePath} /></div> : null}
-                    {id === 'problems' ? (
-                      <ProblemsPanel problems={problems} checking={checking} onRefresh={() => checkProblems(activePath)} onOpen={(p) => openFile(p, activeGroup)} onJump={jumpToLine} />
-                    ) : null}
-                    {id === 'review' ? <div className="panel-scroll"><AgentReview review={review} onRevert={revertFile} onOpen={(p) => openFile(p, activeGroup)} /></div> : null}
-                    {id === 'diff' ? (
-                      <div className="panel-scroll"><DiffPanel checkpoints={room.checkpoints} current={currentContent} selectedId={selectedDiffId} onSelectId={setSelectedDiffId} /></div>
-                    ) : null}
-                    {id === 'replay' ? <ReplayPanel room={roomName} tick={room.replayTick} /> : null}
-                  </div>
-                ))}
-              </div>
-            ) : null}
+            <div className="panel-body">
+              {panelTabs.map(([id]) => (
+                <div key={id} style={{ display: panelTab === id ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column' }}>
+                  {id === 'live' ? (
+                    <LivePanel events={live.events} agentActions={room.agentActions} onOpen={(p, l) => jumpToLine(p, l)} />
+                  ) : null}
+                  {id === 'terminal' ? <Terminal room={roomName} actor={user.name} events={room.terminalEvents} injected={terminalFeed} /> : null}
+                  {id === 'output' ? <div className="panel-scroll"><OutputPanel execs={room.execs} onRun={() => run()} activeFile={activePath} /></div> : null}
+                  {id === 'problems' ? (
+                    <ProblemsPanel problems={problems} checking={checking} onRefresh={() => checkProblems(activePath)} onOpen={(p) => openFile(p, safeActiveGroup)} onJump={jumpToLine} />
+                  ) : null}
+                  {id === 'review' ? <div className="panel-scroll"><AgentReview review={review} onRevert={revertFile} onOpen={(p) => openFile(p, safeActiveGroup)} /></div> : null}
+                  {id === 'diff' ? (
+                    <div className="panel-scroll"><DiffPanel checkpoints={room.checkpoints} current={currentContent} selectedId={selectedDiffId} onSelectId={setSelectedDiffId} /></div>
+                  ) : null}
+                  {id === 'replay' ? <ReplayPanel room={roomName} tick={room.replayTick} /> : null}
+                </div>
+              ))}
+            </div>
           </div>
         </section>
 
@@ -1347,24 +1809,19 @@ export default function Studio() {
                   agents={room.aiAgents}
                   bridge={room.bridgeConnected}
                   maxAgents={settings.maxAgents}
-                  onSpawn={(task) => {
-                    if (room.aiAgents.filter((a) => a.state === 'working').length >= settings.maxAgents) {
-                      notif.notify(`Agent limit reached (${settings.maxAgents}). Wait for one to finish or raise it in Settings.`);
-                      return;
-                    }
-                    const active = room.aiConfig?.active || {};
-                    room.spawnAgent(task, {
-                      provider: active.provider, model: active.model,
-                      mode: settings.agentMode, speed: settings.actionSpeed,
-                    });
-                  }}
+                  onSpawn={spawnAgentSafe}
                   onStop={room.stopAgent}
                   onSetActive={(next) => {
                     fetch('/api/ai/providers', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ active: next }),
-                    }).then(() => room.refreshAI()).catch(() => {});
+                    })
+                      .then((res) => {
+                        if (!res.ok) throw new Error(`save failed (${res.status})`);
+                        return room.refreshAI();
+                      })
+                      .catch((e) => notif.notify(`Failed to switch active provider: ${e.message}`, { severity: 'error' }));
                   }}
                   onOpenSettings={() => openFile('~settings')}
                 />
@@ -1379,6 +1836,7 @@ export default function Studio() {
               setAutoReply={(v) => setSetting('autoReply', v)}
               mode={settings.agentMode}
               setMode={(m) => setSetting('agentMode', m)}
+              onNotify={(msg) => notif.notify(msg, { severity: 'warn' })}
             />
           </div>
         </aside>
@@ -1399,7 +1857,7 @@ export default function Studio() {
         agentStatus={room.agentStatus}
         agentCount={room.aiAgents.length}
         autoReply={settings.autoReply}
-        notifCount={notif.toasts.length}
+        notifCount={notif.center.length}
         voice={room.voice}
         onJoinVoice={async () => {
           const ok = await room.joinVoice?.();
@@ -1409,16 +1867,18 @@ export default function Studio() {
         onOpenLogin={() => setLoginOpen(true)}
         liveCount={live.events.length}
         demoActive={room.demoActive}
-        selfId={room.awareness.current?.clientId}
+        selfId={room.awarenessState?.clientID}
         onToggleDemo={room.toggleDemo}
         onCopyLink={copyLink}
         onOpenScm={() => { setActivityView('scm'); setSidebarOpen(true); }}
+        onSaveCheckpoint={() => saveCheckpointNow()}
         onOpenProblems={() => { setPanelOpen(true); setPanelTab('problems'); }}
         onCycleTabSize={() => setSetting('tabSize', settings.tabSize === 2 ? 4 : settings.tabSize === 4 ? 8 : 2)}
         onToggleAutoReply={() => setSetting('autoReply', !settings.autoReply)}
         onToggleAgent={() => setAgentOpen((v) => !v)}
         onBell={() => setNotifCenterOpen((v) => !v)}
         onOpenPalette={() => setPalette('commands')}
+        onAccount={handleAccount}
       />
 
       {palette ? (
@@ -1426,11 +1886,11 @@ export default function Studio() {
           initialMode={palette}
           commands={commands}
           files={room.files}
-          symbols={symbols}
-          activeFile={activePath && !activePath.startsWith('~') ? activePath : (room.files[0] || '')}
+          symbols={activeFilePath ? symbols : []}
+          activeFile={activeFilePath}
           currentTheme={settings.theme}
           onSetTheme={(id) => setSetting('theme', id)}
-          onOpenFile={(p) => openFile(p, activeGroup)}
+          onOpenFile={(p) => openFile(p, safeActiveGroup)}
           onClose={() => setPalette(null)}
           onJumpLine={jumpToLine}
         />

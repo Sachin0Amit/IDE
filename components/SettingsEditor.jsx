@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { THEMES } from '../lib/themes';
 import { IconPlay } from './Icons.jsx';
 
@@ -38,72 +38,177 @@ function AIProviders({ aiConfig, onRefresh }) {
   const [state, setState] = useState({});
   const providers = aiConfig?.providers || [];
   const [drafts, setDrafts] = useState({});
+  const [urlDrafts, setUrlDrafts] = useState({});
+  const inflightRef = useRef(new Map());
 
   const save = async (id, patch) => {
-    await fetch('/api/ai/providers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider: id, patch }),
-    });
-    onRefresh?.();
+    const cleanPatch = { ...patch };
+    if (cleanPatch.apiKey !== undefined) {
+      cleanPatch.apiKey = String(cleanPatch.apiKey).trim();
+      if (!cleanPatch.apiKey) return true;
+    }
+    if (cleanPatch.baseUrl !== undefined) {
+      cleanPatch.baseUrl = String(cleanPatch.baseUrl).trim();
+    }
+    const key = `${id}:${JSON.stringify(cleanPatch)}`;
+    if (inflightRef.current.has(key)) return inflightRef.current.get(key);
+
+    const promise = (async () => {
+      try {
+        const res = await fetch('/api/ai/providers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: id, patch: cleanPatch }),
+        });
+        let data = null;
+        try { data = await res.json(); } catch { /* ignore */ }
+        if (!res.ok || data?.ok === false || data?.error) {
+          const msg = (data?.error || `save failed (${res.status})`).slice(0, 60);
+          setState((s) => ({ ...s, [id]: msg }));
+          return false;
+        }
+        if (cleanPatch.apiKey !== undefined) {
+          setDrafts((d) => {
+            const next = { ...d };
+            delete next[id];
+            return next;
+          });
+        }
+        if (cleanPatch.baseUrl !== undefined) {
+          setUrlDrafts((d) => {
+            const next = { ...d };
+            delete next[id];
+            return next;
+          });
+        }
+        setState((s) => {
+          const next = { ...s };
+          if (next[id] && !String(next[id]).startsWith('ok') && next[id] !== 'testing') delete next[id];
+          return next;
+        });
+        onRefresh?.();
+        return true;
+      } catch (e) {
+        setState((s) => ({ ...s, [id]: (e.message || 'save failed').slice(0, 60) }));
+        return false;
+      } finally {
+        inflightRef.current.delete(key);
+      }
+    })();
+
+    inflightRef.current.set(key, promise);
+    return promise;
   };
 
   const test = async (id) => {
     setState((s) => ({ ...s, [id]: 'testing' }));
     try {
+      const pending = {};
+      const keyDraft = (drafts[id] ?? '').trim();
+      if (keyDraft) pending.apiKey = keyDraft;
+      if (urlDrafts[id] !== undefined) pending.baseUrl = urlDrafts[id].trim();
+      if (Object.keys(pending).length) {
+        const saved = await save(id, pending);
+        if (!saved) return;
+      }
       const res = await fetch('/api/ai/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: id }),
       });
-      const data = await res.json();
-      setState((s) => ({ ...s, [id]: data.ok ? `ok ${data.ms}ms` : (data.error || 'failed').slice(0, 60) }));
+      let data = null;
+      try { data = await res.json(); } catch { /* ignore */ }
+      if (!res.ok) {
+        setState((s) => ({ ...s, [id]: (data?.error || `failed (${res.status})`).slice(0, 60) }));
+        return;
+      }
+      setState((s) => ({ ...s, [id]: data?.ok ? `ok ${data.ms}ms` : (data?.error || 'failed').slice(0, 60) }));
     } catch (e) {
-      setState((s) => ({ ...s, [id]: e.message }));
+      setState((s) => ({ ...s, [id]: (e.message || 'failed').slice(0, 60) }));
+    }
+  };
+
+  const onSwitchKey = (fn) => (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fn();
     }
   };
 
   return (
-    <div className="settings-section" style={{ maxWidth: 820 }}>
+    <div className="settings-section" style={{ maxWidth: 920 }}>
       <h3>AI Providers</h3>
       <div className="set-note" style={{ marginBottom: 10, lineHeight: 1.6 }}>
         Keys are stored on the server in <code>data/ai-config.json</code> and never sent to other peers.
         Enable a provider, paste its key, pick a model, then set it as the room default from the agent panel.
       </div>
       <div className="ai-provider-list">
-        {providers.map((p) => (
-          <div className="ai-provider-row" key={p.id}>
-            <span
-              className="switch"
-              role="switch"
-              aria-checked={p.enabled}
-              onClick={() => save(p.id, { enabled: !p.enabled })}
-              style={{ width: 30, height: 17, flex: 'none' }}
-            />
-            <span className="ap-name">{p.label}</span>
-            <input
-              type="password"
-              placeholder={p.hasKey ? `key ${p.keyPreview}` : `paste ${p.keyHint}`}
-              defaultValue={drafts[p.id] ?? ''}
-              onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
-              onBlur={() => { if (drafts[p.id]) save(p.id, { apiKey: drafts[p.id] }); }}
-              spellCheck={false}
-            />
-            <select
-              value={p.model || ''}
-              onChange={(e) => save(p.id, { model: e.target.value })}
-              title="Default model"
-            >
-              {p.models.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
-            <button className="btn" onClick={() => test(p.id)} title="Send a test prompt">
-              <IconPlay width={10} height={10} /> Test
-            </button>
-            <span className={`ap-state ${String(state[p.id] || '').startsWith('ok') ? 'on' : ''}`} style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {state[p.id] || (p.enabled ? 'enabled' : 'off')}
-            </span>
-          </div>
-        ))}
+        {providers.map((p) => {
+          const statusText = state[p.id] || (p.enabled ? 'enabled' : 'off');
+          const testing = state[p.id] === 'testing';
+          return (
+            <div className="ai-provider-row" key={p.id} style={{ flexWrap: 'wrap' }}>
+              <span
+                className={`switch ${p.enabled ? 'on' : ''}`}
+                role="switch"
+                tabIndex={0}
+                aria-checked={!!p.enabled}
+                aria-label={`Enable ${p.label}`}
+                onClick={() => save(p.id, { enabled: !p.enabled })}
+                onKeyDown={onSwitchKey(() => save(p.id, { enabled: !p.enabled }))}
+              />
+              <span className="ap-name">{p.label}</span>
+              <input
+                type="password"
+                placeholder={p.hasKey ? `key ${p.keyPreview}` : `paste ${p.keyHint}`}
+                value={drafts[p.id] ?? ''}
+                onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                onBlur={() => { if ((drafts[p.id] ?? '').trim()) save(p.id, { apiKey: drafts[p.id].trim() }); }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && (drafts[p.id] ?? '').trim()) save(p.id, { apiKey: drafts[p.id].trim() }); }}
+                spellCheck={false}
+              />
+              {p.kind === 'openai' ? (
+                <input
+                  type="url"
+                  placeholder={p.baseUrl || 'base URL (e.g. http://localhost:1234/v1)'}
+                  value={urlDrafts[p.id] ?? p.baseUrl ?? ''}
+                  onChange={(e) => setUrlDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                  onBlur={() => {
+                    const next = urlDrafts[p.id];
+                    if (next !== undefined && next.trim() !== (p.baseUrl || '')) {
+                      save(p.id, { baseUrl: next.trim() });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && urlDrafts[p.id] !== undefined) {
+                      save(p.id, { baseUrl: urlDrafts[p.id].trim() });
+                    }
+                  }}
+                  title="OpenAI-compatible API base URL"
+                  spellCheck={false}
+                  style={{ minWidth: 200 }}
+                />
+              ) : null}
+              <select
+                value={p.model || ''}
+                onChange={(e) => save(p.id, { model: e.target.value })}
+                title="Default model"
+              >
+                {(p.models || []).map((m) => <option key={m} value={m}>{m}</option>)}
+              </select>
+              <button className="btn" onClick={() => test(p.id)} disabled={testing} title="Send a test prompt">
+                <IconPlay width={10} height={10} /> Test
+              </button>
+              <span
+                className={`ap-state ${String(state[p.id] || '').startsWith('ok') ? 'on' : ''}`}
+                title={statusText}
+                style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}
+              >
+                {statusText}
+              </span>
+            </div>
+          );
+        })}
       </div>
       <div className="set-note" style={{ marginTop: 10, lineHeight: 1.6 }}>
         OpenAI-compatible endpoints (DeepSeek, Groq, OpenRouter, Ollama, LM Studio, vLLM) work out of the box —
@@ -148,7 +253,17 @@ export default function SettingsEditor({ settings, onSet, aiConfig, onRefreshAI 
       );
     }
     if (m.type === 'bool') {
-      return <span className={`switch ${val ? 'on' : ''}`} onClick={() => onSet(key, !val)} role="switch" aria-checked={!!val} />;
+      return (
+        <span
+          className={`switch ${val ? 'on' : ''}`}
+          onClick={() => onSet(key, !val)}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSet(key, !val); } }}
+          role="switch"
+          tabIndex={0}
+          aria-checked={!!val}
+          aria-label={m.name}
+        />
+      );
     }
     if (m.type === 'maxAgents') {
       return (

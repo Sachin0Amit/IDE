@@ -7,13 +7,19 @@ use serde_json::{json, Value};
 use yrs::sync::awareness::{Awareness, AwarenessUpdate};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
-use yrs::{Assoc, IndexedSequence, Text, Transact};
+use yrs::{Assoc, Doc, IndexedSequence, Text, Transact};
 
 /// Apply a raw awareness frame (prefix byte already stripped) coming from a
-/// browser client. Returns false when the frame was malformed.
+/// browser client. Returns false when the frame was malformed or attempts to
+/// overwrite the awareness instance's own local client id.
 pub fn aw_apply_frame(aw: &Awareness, bytes: &[u8]) -> bool {
     match AwarenessUpdate::decode_v1(bytes) {
-        Ok(update) => aw.apply_update(update).is_ok(),
+        Ok(update) => {
+            if update.clients.contains_key(&aw.client_id()) {
+                return false;
+            }
+            aw.apply_update(update).is_ok()
+        }
         Err(_) => false,
     }
 }
@@ -76,11 +82,9 @@ pub fn aw_set_field(aw: &Awareness, field: &str, value: Value) {
     aw.set_local_state_raw(next.to_string());
 }
 
-/// Build the yjs-compatible relative-position JSON for a character offset
-/// inside `file:<path>` (assoc 0, exactly what the Node server produced via
-/// `Y.createRelativePositionFromTypeIndex` + `Y.relativePositionToJSON`).
-pub fn cursor_json(aw: &Awareness, file: &str, index: u32) -> Value {
-    let doc = aw.doc();
+/// Build the yjs-compatible relative-position JSON for a byte offset inside
+/// `file:<path>` against an explicit `Doc`.
+pub fn cursor_json_for_doc(doc: &Doc, file: &str, index: u32) -> Value {
     let tname = format!("file:{}", file);
     let text = doc.get_or_insert_text(tname.clone());
     let mut txn = doc.transact_mut();
@@ -97,6 +101,13 @@ pub fn cursor_json(aw: &Awareness, file: &str, index: u32) -> Value {
         },
         None => json!({ "tname": tname, "assoc": 0 }),
     }
+}
+
+/// Build the yjs-compatible relative-position JSON for a character offset
+/// inside `file:<path>` (assoc 0, exactly what the Node server produced via
+/// `Y.createRelativePositionFromTypeIndex` + `Y.relativePositionToJSON`).
+pub fn cursor_json(aw: &Awareness, file: &str, index: u32) -> Value {
+    cursor_json_for_doc(aw.doc(), file, index)
 }
 
 /// Parse a live state into a presence entry, or None when there is no user.
@@ -133,7 +144,7 @@ pub fn presence_from_state(state: &Value, room_doc_client_id: u64) -> Option<Val
         // The legacy AI peer writes into the room doc, so its CRDT client id
         // differs from its awareness id - publish it so browsers can
         // attribute the edits (kept byte-compatible with the Node server).
-        if ai {
+        if ai && agent_id.is_null() {
             o.insert("docClientId".into(), json!(room_doc_client_id));
         }
     }

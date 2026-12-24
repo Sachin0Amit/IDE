@@ -6,7 +6,12 @@ import { IconHistory, IconSave } from './Icons.jsx';
 // IntelliJ-style local history: checkpoints you can save and diff against.
 export default function TimelineView({ checkpoints, onSave, onDiff }) {
   const [label, setLabel] = useState('');
-  const list = [...checkpoints].reverse();
+  const list = [...(checkpoints || [])].reverse();
+
+  const submit = () => {
+    onSave(label.trim() || 'checkpoint');
+    setLabel('');
+  };
 
   return (
     <div className="view">
@@ -19,9 +24,9 @@ export default function TimelineView({ checkpoints, onSave, onDiff }) {
           placeholder="checkpoint label…"
           value={label}
           onChange={(e) => setLabel(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') { onSave(label || 'checkpoint'); setLabel(''); } }}
+          onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
         />
-        <button className="primary" onClick={() => { onSave(label || 'checkpoint'); setLabel(''); }}>
+        <button className="primary" onClick={submit}>
           <IconSave /> Save
         </button>
       </div>

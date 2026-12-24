@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { FileChip, IconPlay, IconPlayCircle, IconStop, IconRestart, IconBraces } from './Icons.jsx';
+import { FileChip, IconPlay, IconPlayCircle, IconBraces } from './Icons.jsx';
 
 const RUNNABLE = /\.(js|mjs|cjs|py|rs|c|cpp|cc|cxx|pl)$/i;
 
@@ -11,7 +11,7 @@ export default function RunView({ files, activeFile, onRun, execs, onOpenOutput 
   const [selected, setSelected] = useState(activeFile || '');
 
   const runnable = useMemo(() => files.filter((f) => RUNNABLE.test(f)), [files]);
-  const launch = selected && RUNNABLE.test(selected) ? selected : runnable.find((f) => f === activeFile) || runnable[0] || '';
+  const launch = runnable.includes(selected) ? selected : runnable.find((f) => f === activeFile) || runnable[0] || '';
   const history = [...(execs || [])].reverse().slice(0, 25);
 
   return (

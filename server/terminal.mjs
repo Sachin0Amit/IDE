@@ -19,6 +19,12 @@ export async function runTerminalCommand(room, rawCmd) {
         '  node <file>     run a javascript file',
         '  touch <file>    create an empty file',
         '  rm <file>       delete a file',
+        '  mv <src> <dst>  rename or move a file',
+        '  cp <src> <dst>  copy a file',
+        '  head [-n N] <f> print first lines of a file',
+        '  tail [-n N] <f> print last lines of a file',
+        '  wc <file>       count lines, words and bytes',
+        '  grep <q> [file] search workspace files',
         '  git status      working changes vs last checkpoint',
         '  git log         checkpoint history',
         '  echo <text>     echo text',
@@ -34,10 +40,11 @@ export async function runTerminalCommand(room, rawCmd) {
     }
     case 'touch': {
       if (!arg) return { output: 'usage: touch <file>' };
-      if (room.filePaths().includes(arg)) return { output: `touch: ${arg}: file exists` };
+      const clean = arg.replace(/^\/+/, '');
+      if (room.filePaths().includes(clean)) return { output: `touch: ${clean}: file exists` };
       try {
-        room.createFile(arg);
-        return { output: `created ${arg}` };
+        const created = room.createFile(clean);
+        return { output: `created ${created}` };
       } catch (e) {
         return { output: `touch: ${e.message}` };
       }
@@ -48,18 +55,98 @@ export async function runTerminalCommand(room, rawCmd) {
       room.deleteFile(arg);
       return { output: `removed ${arg}` };
     }
+    case 'mv': {
+      if (rest.length < 2) return { output: 'usage: mv <src> <dst>' };
+      try {
+        const to = room.renameFile(rest[0], rest[1]);
+        return { output: `moved ${rest[0]} -> ${to}` };
+      } catch (e) {
+        return { output: `mv: ${e.message}` };
+      }
+    }
+    case 'cp': {
+      if (rest.length < 2) return { output: 'usage: cp <src> <dst>' };
+      const src = rest[0];
+      const dstRaw = String(rest[1] || '').trim().replace(/^\/+/, '');
+      if (!room.filePaths().includes(src)) return { output: `cp: ${src}: no such file` };
+      if (room.filePaths().includes(dstRaw)) return { output: `cp: ${dstRaw}: destination already exists` };
+      try {
+        const dst = room.createFile(dstRaw);
+        const content = room.fileText(src);
+        room.doc.transact(() => {
+          const t = room.doc.getText(`file:${dst}`);
+          if (t.length > 0) t.delete(0, t.length);
+          if (content) t.insert(0, content);
+        });
+        return { output: `copied ${src} -> ${dst}` };
+      } catch (e) {
+        return { output: `cp: ${e.message}` };
+      }
+    }
+    case 'head':
+    case 'tail': {
+      let n = 10;
+      let target = null;
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === '-n') {
+          if (i + 1 >= rest.length) return { output: `${head}: option requires an argument -- n` };
+          const rawN = rest[i + 1];
+          if (!/^\d+$/.test(rawN)) return { output: `${head}: invalid number of lines: '${rawN}'` };
+          const parsed = Number.parseInt(rawN, 10);
+          n = Math.min(parsed, 500);
+          i += 1;
+        } else {
+          target = rest[i];
+        }
+      }
+      if (!target) return { output: `usage: ${head} [-n N] <file>` };
+      if (!room.filePaths().includes(target)) return { output: `${head}: ${target}: no such file` };
+      const text = room.fileText(target);
+      const lines = text === '' ? [] : (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
+      const slice = head === 'head' ? lines.slice(0, n) : (n === 0 ? [] : lines.slice(Math.max(0, lines.length - n)));
+      return { output: slice.join('\n').slice(0, 8000) };
+    }
+    case 'wc': {
+      if (!arg) return { output: 'usage: wc <file>' };
+      if (!room.filePaths().includes(arg)) return { output: `wc: ${arg}: no such file` };
+      const text = room.fileText(arg);
+      const lines = text ? text.split('\n').length : 0;
+      const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+      const bytes = Buffer.byteLength(text, 'utf8');
+      return { output: `${lines} lines  ${words} words  ${bytes} bytes  ${arg}` };
+    }
+    case 'grep': {
+      if (!rest.length || !rest[0]) return { output: 'usage: grep <text> [file]' };
+      const query = rest[0];
+      const files = rest.length > 1 ? [rest[1]] : room.filePaths();
+      if (rest.length > 1 && !room.filePaths().includes(rest[1])) {
+        return { output: `grep: ${rest[1]}: no such file` };
+      }
+      const hits = [];
+      for (const p of files) {
+        const lines = room.fileText(p).split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].includes(query)) {
+            hits.push(`${p}:${i + 1}: ${lines[i].slice(0, 160)}`);
+            if (hits.length >= 100) break;
+          }
+        }
+        if (hits.length >= 100) break;
+      }
+      return { output: hits.length ? hits.join('\n') : '(no matches)' };
+    }
     case 'git': {
       const sub = rest[0] || '';
       if (sub === 'status') {
         const cps = room.checkpoints();
-        const base = cps.length ? cps[cps.length - 1].files : {};
+        const base = cps.length ? (cps[cps.length - 1].files || {}) : {};
         const now = room.filesSnapshot();
         const lines = ['On branch main', 'Your branch is up to date with the CRDT workspace.', ''];
         const paths = [...new Set([...Object.keys(base), ...Object.keys(now)])].sort();
         let changed = 0;
         for (const p of paths) {
-          const before = base[p] ?? null;
-          const after = now[p] ?? null;
+          const before = Object.hasOwn(base, p) ? base[p] : null;
+          const after = Object.hasOwn(now, p) ? now[p] : null;
           if (before === after) continue;
           changed += 1;
           const status = before == null ? 'new file' : after == null ? 'deleted' : 'modified';
@@ -107,9 +194,12 @@ function execFile(room, p, forcedLang) {
   if (!room.filePaths().includes(p)) return Promise.resolve({ output: `run: ${p}: no such file` });
   const language = forcedLang || languageFor(p);
   if (!language || language === 'html') return Promise.resolve({ output: `run: ${p}: unsupported file type` });
-  return runCode({ language, path: p, files: room.filesSnapshot() }).then((r) => ({
-    output: (r.output || '(no output)') + `\n[exit ${r.exitCode}${r.timedOut ? ', timed out' : ''} in ${r.durationMs}ms]`,
-  }));
+  return runCode({ language, path: p, files: room.filesSnapshot() }).then((r) => {
+    const exitLabel = r.timedOut ? 'timed out' : `exit ${r.exitCode ?? 'unknown'}`;
+    return {
+      output: (r.output || '(no output)') + `\n[${exitLabel} in ${r.durationMs}ms]`,
+    };
+  });
 }
 
 function tokenize(s) {

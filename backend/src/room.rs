@@ -6,7 +6,7 @@
 
 use crate::agents::AgentShared;
 use crate::aw::{
-    aw_apply_frame, aw_encode, aw_remove_broadcast, aw_set_field, aw_snapshot, cursor_json,
+    aw_apply_frame, aw_encode, aw_remove_broadcast, aw_set_field, aw_snapshot, cursor_json_for_doc,
     live_states, presence_from_state,
 };
 use crate::demo::BotHandle;
@@ -15,9 +15,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::Sender;
+use tokio::sync::{oneshot, Notify};
 use yrs::sync::awareness::Awareness;
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, Map as _, ReadTxn, StateVector, Text, Transact, Update, WriteTxn};
@@ -42,12 +43,20 @@ pub struct ConnInfo {
     pub name: String,
     pub color: String,
     pub client_id: Option<u64>,
-    pub tx: UnboundedSender<OutMsg>,
+    pub tx: Sender<OutMsg>,
+    pub disconnect: Arc<Notify>,
 }
 
 pub struct BridgeHandle {
     pub conn_id: u64,
-    pub tx: UnboundedSender<OutMsg>,
+    pub tx: Sender<OutMsg>,
+    pub disconnect: Arc<Notify>,
+}
+
+fn send_or_disconnect(tx: &Sender<OutMsg>, disconnect: &Arc<Notify>, msg: OutMsg) {
+    if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+        disconnect.notify_one();
+    }
 }
 
 pub struct Approval {
@@ -78,7 +87,9 @@ pub struct Room {
     pub epoch: String,
     pub policy_auto: AtomicBool,
     pub last_active_file: Mutex<Option<String>>,
+    pub legacy_lock: tokio::sync::Mutex<()>,
     ai_gen: AtomicU64,
+    last_touch: AtomicU64,
     pub workspace: PathBuf,
 }
 
@@ -158,9 +169,10 @@ console.log("sorted:", [...numbers].sort((a, b) => a - b).join(", "));
 ];
 
 impl Room {
-    pub fn create(name: &str, data_dir: &PathBuf) -> std::sync::Arc<Room> {
+    pub fn create(name: &str, data_dir: &PathBuf) -> Result<Arc<Room>, String> {
         let rooms_dir = data_dir.join("rooms");
-        let _ = std::fs::create_dir_all(&rooms_dir);
+        std::fs::create_dir_all(&rooms_dir)
+            .map_err(|e| format!("cannot create rooms dir: {}", e))?;
         let log_path = rooms_dir.join(format!("{}.jsonl", name));
 
         let doc = Doc::with_client_id(rand_doc_client_id());
@@ -172,9 +184,7 @@ impl Room {
             .create(true)
             .append(true)
             .open(&log_path)
-            .unwrap_or_else(|_| {
-                panic!("cannot open room log {}", log_path.display())
-            });
+            .map_err(|e| format!("cannot open room log {}: {}", log_path.display(), e))?;
 
         let mut next_id: u64 = 0;
         let mut log: Vec<Value> = Vec::new();
@@ -226,14 +236,43 @@ impl Room {
             epoch: rand_frag(8),
             policy_auto: AtomicBool::new(false),
             last_active_file: Mutex::new(None),
+            legacy_lock: tokio::sync::Mutex::new(()),
             ai_gen: AtomicU64::new(0),
+            last_touch: AtomicU64::new(now_ms()),
             workspace: data_dir.join("workspaces").join(name),
         };
 
-        let room = std::sync::Arc::new(room);
+        let room = Arc::new(room);
         room.seed_if_needed();
         tracing::info!(room = %name, files = room.file_paths().len(), "room ready");
-        room
+        Ok(room)
+    }
+
+    pub fn touch(&self) {
+        self.last_touch.store(now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn last_touch(&self) -> u64 {
+        self.last_touch.load(Ordering::Relaxed)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        if !self.conns.lock().unwrap().is_empty() {
+            return false;
+        }
+        if !self.bots.lock().unwrap().is_empty() {
+            return false;
+        }
+        if !self.agents.lock().unwrap().is_empty() {
+            return false;
+        }
+        if !self.approvals.lock().unwrap().is_empty() {
+            return false;
+        }
+        if self.bridge.lock().unwrap().is_some() {
+            return false;
+        }
+        true
     }
 
     fn seed_if_needed(&self) {
@@ -288,7 +327,7 @@ impl Room {
 
     pub fn create_file(&self, raw: &str) -> Result<String, String> {
         let p = raw.trim().trim_start_matches('/').to_string();
-        if p.is_empty() || p.contains("..") || p.len() > 120 {
+        if !is_valid_rel_path(&p) || p.len() > 120 {
             return Err("invalid file name".into());
         }
         self.mutate_local("user", |txn| {
@@ -309,6 +348,71 @@ impl Room {
                 text.remove_range(txn, 0, len);
             }
         });
+    }
+
+    pub fn rename_file(&self, from: &str, to_raw: &str) -> Result<String, String> {
+        let to = to_raw.trim().trim_start_matches('/').to_string();
+        if !is_valid_rel_path(&to) || to.len() > 120 {
+            return Err("invalid file name".into());
+        }
+        let bytes = {
+            let doc = self.doc.lock().unwrap();
+            let mut txn = doc.transact_mut();
+            let map = txn.get_or_insert_map("files");
+            if map.get(&txn, from).is_none() {
+                return Err("source file not found".into());
+            }
+            if map.get(&txn, to.as_str()).is_some() {
+                return Err("destination already exists".into());
+            }
+            let old_text = txn.get_or_insert_text(format!("file:{}", from));
+            let content = old_text.get_string(&txn);
+            let old_len = old_text.len(&txn);
+            if old_len > 0 {
+                old_text.remove_range(&mut txn, 0, old_len);
+            }
+            map.remove(&mut txn, from);
+            map.insert(&mut txn, to.clone(), 1);
+            let new_text = txn.get_or_insert_text(format!("file:{}", to));
+            if !content.is_empty() {
+                new_text.insert(&mut txn, 0, &content);
+            }
+            txn.encode_update_v1()
+        };
+        self.adopt_known(&bytes);
+        self.log_y("user", &bytes);
+        self.broadcast_raw(PREFIX_Y, &bytes, None);
+        Ok(to)
+    }
+
+    pub fn copy_file(&self, from: &str, to_raw: &str) -> Result<String, String> {
+        let to = to_raw.trim().trim_start_matches('/').to_string();
+        if !is_valid_rel_path(&to) || to.len() > 120 {
+            return Err("invalid file name".into());
+        }
+        let bytes = {
+            let doc = self.doc.lock().unwrap();
+            let mut txn = doc.transact_mut();
+            let map = txn.get_or_insert_map("files");
+            if map.get(&txn, from).is_none() {
+                return Err("source file not found".into());
+            }
+            if map.get(&txn, to.as_str()).is_some() {
+                return Err("destination already exists".into());
+            }
+            let src_text = txn.get_or_insert_text(format!("file:{}", from));
+            let content = src_text.get_string(&txn);
+            map.insert(&mut txn, to.clone(), 1);
+            let dst_text = txn.get_or_insert_text(format!("file:{}", to));
+            if !content.is_empty() {
+                dst_text.insert(&mut txn, 0, &content);
+            }
+            txn.encode_update_v1()
+        };
+        self.adopt_known(&bytes);
+        self.log_y("user", &bytes);
+        self.broadcast_raw(PREFIX_Y, &bytes, None);
+        Ok(to)
     }
 
     // ---------- doc mutations ----------
@@ -338,6 +442,8 @@ impl Room {
             Err(_) => return,
         };
         {
+            // Note: `yrs 0.21` exposes `update.state_vector()` for struct owners;
+            // `delete_set` is not publicly exposed on `yrs::Update` in 0.21.
             let known = self.known.lock().unwrap();
             for (client, _) in update.state_vector().iter() {
                 if !known.contains(client) {
@@ -405,15 +511,14 @@ impl Room {
     // ---------- event log ----------
 
     pub fn append_log(&self, mut entry: Value) -> Value {
+        let mut log = self.log.lock().unwrap();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let ts = now_ms();
         if let Some(o) = entry.as_object_mut() {
             o.insert("id".into(), json!(id));
             o.insert("ts".into(), json!(ts));
         }
-        let mut log = self.log.lock().unwrap();
         log.push(entry.clone());
-        drop(log);
         if let Ok(mut file) = self.log_file.lock() {
             use std::io::Write;
             let _ = writeln!(file, "{}", entry);
@@ -435,9 +540,13 @@ impl Room {
 
     fn exec_event(&self, e: &Value) -> Value {
         let mut o = Map::new();
-        for k in ["id", "ts", "type", "path", "ok", "output", "durationMs"] {
+        for k in ["id", "ts", "type", "actor", "path", "ok", "output", "durationMs"] {
             o.insert(k.into(), e.get(k).cloned().unwrap_or(Value::Null));
         }
+        o.insert(
+            "timedOut".into(),
+            json!(e.get("timedOut").and_then(|v| v.as_bool()).unwrap_or(false)),
+        );
         Value::Object(o)
     }
 
@@ -564,16 +673,16 @@ impl Room {
 
     pub fn broadcast_json(&self, value: &Value, except: Option<u64>) {
         let text = value.to_string();
-        let conns: Vec<UnboundedSender<OutMsg>> = {
+        let conns: Vec<(Sender<OutMsg>, Arc<Notify>)> = {
             let conns = self.conns.lock().unwrap();
             conns
                 .values()
                 .filter(|c| Some(c.conn_id) != except)
-                .map(|c| c.tx.clone())
+                .map(|c| (c.tx.clone(), c.disconnect.clone()))
                 .collect()
         };
-        for tx in conns {
-            let _ = tx.send(OutMsg::Txt(text.clone()));
+        for (tx, disconnect) in conns {
+            send_or_disconnect(&tx, &disconnect, OutMsg::Txt(text.clone()));
         }
     }
 
@@ -581,31 +690,48 @@ impl Room {
         let mut msg = Vec::with_capacity(payload.len() + 1);
         msg.push(prefix);
         msg.extend_from_slice(payload);
-        let conns: Vec<UnboundedSender<OutMsg>> = {
+        let conns: Vec<(Sender<OutMsg>, Arc<Notify>)> = {
             let conns = self.conns.lock().unwrap();
             conns
                 .values()
                 .filter(|c| Some(c.conn_id) != except)
-                .map(|c| c.tx.clone())
+                .map(|c| (c.tx.clone(), c.disconnect.clone()))
                 .collect()
         };
-        for tx in conns {
-            let _ = tx.send(OutMsg::Bin(msg.clone()));
+        for (tx, disconnect) in conns {
+            send_or_disconnect(&tx, &disconnect, OutMsg::Bin(msg.clone()));
         }
     }
 
-    fn send_to_conn(&self, conn_id: u64, msg: OutMsg) {
+    pub fn send_to_conn(&self, conn_id: u64, msg: OutMsg) {
         let conns = self.conns.lock().unwrap();
         if let Some(conn) = conns.get(&conn_id) {
-            let _ = conn.tx.send(msg);
+            send_or_disconnect(&conn.tx, &conn.disconnect, msg);
         }
     }
 
     pub fn add_conn(&self, conn: ConnInfo) {
         let conn_id = conn.conn_id;
-        // awareness snapshot first, like the Node server
+        // awareness snapshots first (human peers, bots and active agents)
+        let mut snapshots = Vec::new();
         if let Some(snapshot) = aw_snapshot(&self.aw) {
-            self.send_to_conn(conn_id, OutMsg::Bin(snapshot));
+            snapshots.push(snapshot);
+        }
+        {
+            let bots = self.bots.lock().unwrap();
+            for bot in bots.values() {
+                if let Some(s) = aw_snapshot(&bot.aw) {
+                    snapshots.push(s);
+                }
+            }
+        }
+        {
+            let agents = self.agents.lock().unwrap();
+            for agent in agents.values() {
+                if let Some(s) = aw_snapshot(&agent.aw) {
+                    snapshots.push(s);
+                }
+            }
         }
         let hello = json!({
             "t": "hello",
@@ -613,21 +739,49 @@ impl Room {
             "epoch": self.epoch,
             "fresh": self.log_len() <= 2,
             "chat": self.chat_history(80),
+            "terminal": self.terminal_history(60),
             "checkpoints": self.checkpoints(),
             "annotations": self.annotations(40),
             "approvals": self.pending_approvals_list(),
             "eventCount": self.log_len(),
         });
         self.conns.lock().unwrap().insert(conn_id, conn);
+        for snapshot in snapshots {
+            let mut frame = Vec::with_capacity(snapshot.len() + 1);
+            frame.push(PREFIX_AWARENESS);
+            frame.extend_from_slice(&snapshot);
+            self.send_to_conn(conn_id, OutMsg::Bin(frame));
+        }
         self.send_to_conn(conn_id, OutMsg::Txt(hello.to_string()));
         self.send_presence();
     }
 
-    pub fn set_conn_client(&self, conn_id: u64, client_id: Option<u64>) {
-        let mut conns = self.conns.lock().unwrap();
-        if let Some(c) = conns.get_mut(&conn_id) {
-            c.client_id = client_id;
+    pub fn try_register_conn_client(&self, conn_id: u64, cid: u64) -> bool {
+        const MAX_JS_SAFE_INT: u64 = (1u64 << 53) - 1;
+        if cid > MAX_JS_SAFE_INT || cid == self.doc_client_id || cid == self.aw_self {
+            return false;
         }
+        {
+            let mut conns = self.conns.lock().unwrap();
+            if let Some(existing) = conns.get(&conn_id).and_then(|c| c.client_id) {
+                if existing != cid {
+                    return false;
+                }
+            }
+            if conns
+                .values()
+                .any(|c| c.conn_id != conn_id && c.client_id == Some(cid))
+            {
+                return false;
+            }
+            if let Some(c) = conns.get_mut(&conn_id) {
+                c.client_id = Some(cid);
+            } else {
+                return false;
+            }
+        }
+        self.register_client(cid);
+        true
     }
 
     pub fn conn_client_id(&self, conn_id: u64) -> Option<u64> {
@@ -674,9 +828,12 @@ impl Room {
     }
 
     /// Awareness frame from a browser: apply, relay the original bytes to
-    /// the others, then refresh presence.
+    /// the others, then refresh presence. Malformed frames or updates
+    /// targeting the room's own awareness id are dropped.
     pub fn client_awareness(&self, conn_id: u64, bytes: &[u8]) {
-        aw_apply_frame(&self.aw, bytes);
+        if !aw_apply_frame(&self.aw, bytes) {
+            return;
+        }
         self.broadcast_raw(PREFIX_AWARENESS, bytes, Some(conn_id));
         self.send_presence();
     }
@@ -763,11 +920,16 @@ impl Room {
             .and_then(|o| o.as_str())
             .unwrap_or("")
             .to_string();
+        let timed_out = result
+            .get("timedOut")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(false);
         let e = self.append_log(json!({
             "type": "exec",
             "actor": actor,
             "path": path,
             "ok": result.get("ok").cloned().unwrap_or(json!(false)),
+            "timedOut": timed_out,
             "output": truncate_chars(&output, 8000),
             "durationMs": result.get("durationMs").cloned().unwrap_or(json!(0)),
         }));
@@ -776,9 +938,57 @@ impl Room {
             "msg": {
                 "id": e["id"], "ts": e["ts"], "type": "exec",
                 "actor": actor, "path": path,
-                "ok": e["ok"], "output": e["output"], "durationMs": e["durationMs"],
+                "ok": e["ok"], "timedOut": e["timedOut"],
+                "output": e["output"], "durationMs": e["durationMs"],
             }
         })
+    }
+
+    pub fn terminal_history(&self, limit: usize) -> Vec<Value> {
+        let log = self.log.lock().unwrap();
+        let mut selected: Vec<Value> = Vec::new();
+        for e in log.iter() {
+            if e.get("type").and_then(|t| t.as_str()) != Some("terminal") {
+                continue;
+            }
+            if e.get("clear").and_then(|c| c.as_bool()).unwrap_or(false) {
+                selected.clear();
+                continue;
+            }
+            selected.push(json!({
+                "id": e.get("id").cloned().unwrap_or(Value::Null),
+                "ts": e.get("ts").cloned().unwrap_or(Value::Null),
+                "actor": e.get("actor").cloned().unwrap_or(json!("user")),
+                "cmd": e.get("cmd").cloned().unwrap_or(json!("")),
+                "output": e.get("output").cloned().unwrap_or(json!("")),
+                "clear": false,
+            }));
+        }
+        if selected.len() > limit {
+            selected = selected.split_off(selected.len() - limit);
+        }
+        selected
+    }
+
+    pub fn record_terminal(&self, actor: &str, cmd: &str, output: &str, clear: bool) -> Value {
+        let e = self.append_log(json!({
+            "type": "terminal",
+            "actor": actor,
+            "cmd": truncate_chars(cmd, 500),
+            "output": truncate_chars(output, 8000),
+            "clear": clear,
+        }));
+        let entry = json!({
+            "id": e["id"],
+            "ts": e["ts"],
+            "actor": e["actor"],
+            "cmd": e["cmd"],
+            "output": e["output"],
+            "clear": clear,
+        });
+        let msg = json!({ "t": "terminal", "entry": entry });
+        self.broadcast_json(&msg, None);
+        entry
     }
 
     // ---------- approvals ----------
@@ -830,6 +1040,24 @@ impl Room {
                 true
             }
             None => false,
+        }
+    }
+
+    pub fn cancel_approvals_for_agent(&self, agent_id: &str) {
+        let removed: Vec<(String, Approval)> = {
+            let mut approvals = self.approvals.lock().unwrap();
+            let ids: Vec<String> = approvals
+                .iter()
+                .filter(|(_, a)| a.agent_id == agent_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| approvals.remove(&id).map(|a| (id, a)))
+                .collect()
+        };
+        for (id, a) in removed {
+            let _ = a.tx.send(false);
+            self.broadcast_json(&json!({ "t": "approval-resolved", "id": id, "ok": false }), None);
         }
     }
 
@@ -897,22 +1125,35 @@ impl Room {
     // ---------- bridge ----------
 
     pub fn attach_bridge(&self, conn_id: u64) {
-        let tx = {
+        let (tx, disconnect) = {
             let conns = self.conns.lock().unwrap();
             conns
                 .get(&conn_id)
-                .map(|c| c.tx.clone())
+                .map(|c| (c.tx.clone(), c.disconnect.clone()))
                 .expect("bridge conn must be registered first")
         };
         let old = {
             let mut bridge = self.bridge.lock().unwrap();
-            bridge.replace(BridgeHandle { conn_id, tx })
+            bridge.replace(BridgeHandle {
+                conn_id,
+                tx,
+                disconnect,
+            })
         };
         if let Some(old) = old {
-            let _ = old.tx.send(OutMsg::Close);
+            send_or_disconnect(&old.tx, &old.disconnect, OutMsg::Close);
         }
         self.broadcast_json(&json!({ "t": "bridge", "connected": true }), None);
         self.send_presence();
+    }
+
+    pub fn is_active_bridge(&self, conn_id: u64) -> bool {
+        self.bridge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|b| b.conn_id == conn_id)
+            .unwrap_or(false)
     }
 
     pub fn detach_bridge(&self, conn_id: u64) {
@@ -936,10 +1177,14 @@ impl Room {
     pub fn send_to_bridge(&self, value: &Value) -> Result<(), String> {
         let bridge = self.bridge.lock().unwrap();
         match bridge.as_ref() {
-            Some(b) => {
-                let _ = b.tx.send(OutMsg::Txt(value.to_string()));
-                Ok(())
-            }
+            Some(b) => match b.tx.try_send(OutMsg::Txt(value.to_string())) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(_)) => {
+                    b.disconnect.notify_one();
+                    Err("local bridge overloaded".into())
+                }
+                Err(TrySendError::Closed(_)) => Err("local bridge disconnected".into()),
+            },
             None => Err("no local bridge connected".into()),
         }
     }
@@ -963,7 +1208,7 @@ impl Room {
         let conns = self.conns.lock().unwrap();
         for conn in conns.values() {
             if conn.client_id == Some(client_id) {
-                let _ = conn.tx.send(OutMsg::Txt(value.to_string()));
+                send_or_disconnect(&conn.tx, &conn.disconnect, OutMsg::Txt(value.to_string()));
                 return true;
             }
         }
@@ -999,24 +1244,97 @@ impl Room {
     pub fn workspace_dir(&self) -> PathBuf {
         let dir = self.workspace.clone();
         let _ = std::fs::create_dir_all(&dir);
+        let real_dir = match std::fs::canonicalize(&dir) {
+            Ok(p) => p,
+            Err(_) => return dir,
+        };
         for (path, content) in self.files_snapshot() {
-            if let Some(full) = safe_join(&dir, &path) {
-                if let Some(parent) = full.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+            if !is_valid_rel_path(&path) {
+                continue;
+            }
+            let parts: Vec<&str> = path.split('/').collect();
+            let mut cur = real_dir.clone();
+            let mut safe = true;
+            // Verify/create each parent directory component without traversing symlinks.
+            for seg in &parts[..parts.len().saturating_sub(1)] {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if std::fs::remove_file(&cur).is_err()
+                                || std::fs::create_dir(&cur).is_err()
+                            {
+                                safe = false;
+                                break;
+                            }
+                        } else if !meta.is_dir() {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if std::fs::create_dir(&cur).is_err() {
+                            safe = false;
+                            break;
+                        }
+                    }
                 }
-                let _ = std::fs::write(full, content);
+                match std::fs::canonicalize(&cur) {
+                    Ok(canon) if canon.starts_with(&real_dir) => cur = canon,
+                    _ => {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if !safe {
+                continue;
+            }
+            let file_name = match parts.last() {
+                Some(n) => *n,
+                None => continue,
+            };
+            let target = cur.join(file_name);
+            if !target.starts_with(&real_dir) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    if std::fs::remove_file(&target).is_err() {
+                        continue;
+                    }
+                } else if !meta.is_file() {
+                    continue;
+                }
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            if let Ok(mut f) = opts.open(&target) {
+                use std::io::Write;
+                let _ = f.write_all(content.as_bytes());
             }
         }
-        dir
+        real_dir
     }
 
     // ---------- legacy AI peer cursor ----------
 
     /// Gold "AI Agent" cursor injected into the room awareness (used by the
     /// legacy single-agent path). Expires after 12s of inactivity.
-    pub fn set_ai_cursor(self: &std::sync::Arc<Self>, file: &str, index: u32) {
+    pub fn set_ai_cursor(self: &Arc<Self>, file: &str, index: u32) {
+        if file.is_empty() || !self.file_paths().contains(&file.to_string()) {
+            return;
+        }
         let gen = self.ai_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let pos = cursor_json(&self.aw, file, index);
+        let pos = {
+            let doc = self.doc.lock().unwrap();
+            cursor_json_for_doc(&doc, file, index)
+        };
         aw_set_field(
             &self.aw,
             "user",

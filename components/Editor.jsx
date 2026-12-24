@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { EditorView, basicSetup } from 'codemirror';
 import { lineNumbers, highlightActiveLineGutter } from '@codemirror/view';
 import { EditorState, Compartment } from '@codemirror/state';
@@ -23,10 +23,15 @@ const tabComp = new Compartment();
 const lineNumComp = new Compartment();
 const themeComp = new Compartment();
 
+function safeTabSize(n) {
+  const v = Math.trunc(Number(n));
+  return Number.isFinite(v) && v >= 1 ? Math.min(16, v) : 2;
+}
+
 function langFor(path) {
   const ext = String(path).split('.').pop().toLowerCase();
   if (ext === 'js' || ext === 'mjs' || ext === 'cjs' || ext === 'jsx') return javascript({ jsx: ext === 'jsx' });
-  if (ext === 'ts' || ext === 'tsx') return javascript({ typescript: true });
+  if (ext === 'ts' || ext === 'tsx') return javascript({ typescript: true, jsx: ext === 'tsx' });
   if (ext === 'py') return python();
   if (ext === 'html' || ext === 'htm') return html();
   if (ext === 'css') return css();
@@ -61,35 +66,55 @@ export function extractSymbols(text) {
 }
 
 export default function Editor({
-  doc, awareness, path, settings = {}, onReady, onCursor, onSelection, onSymbols, liveMark, annotations,
+  doc, awareness, path, settings = {}, onReady, onDispose, onCursor, onSelection, onSymbols, liveMark, annotations,
 }) {
   const hostRef = useRef(null);
   const viewRef = useRef(null);
   const [view, setView] = useState(null);
   const [tick, setTick] = useState(0);
   const symTimerRef = useRef(null);
+  const lastAnnKeyRef = useRef('');
+  const lastLiveKeyRef = useRef('');
   const readyRef = useRef(onReady);
+  const disposeRef = useRef(onDispose);
   const cursorRef = useRef(onCursor);
   const selectionRef = useRef(onSelection);
   const symbolsRef = useRef(onSymbols);
   readyRef.current = onReady;
+  disposeRef.current = onDispose;
   cursorRef.current = onCursor;
   selectionRef.current = onSelection;
   symbolsRef.current = onSymbols;
 
   const th = THEMES[settings.theme] || THEMES['dark-plus'];
+  const minimapTheme = useMemo(() => ({
+    miniCode: th.kind === 'dark' ? '#7d8590' : '#a0a0a0',
+    miniComment: th.tokens.comment,
+    miniString: th.tokens.string,
+    miniKeyword: th.tokens.control,
+  }), [th]);
 
   // ---------- create / destroy ----------
   useEffect(() => {
     if (!doc || !awareness || !path) return undefined;
     const ytext = doc.getText(`file:${path}`);
+    const tabWidth = safeTabSize(settings.tabSize);
 
+    let tickTimer = null;
     const bump = { last: 0 };
     const requestTick = () => {
       const now = Date.now();
-      if (now - bump.last > 90) {
+      const wait = 90 - (now - bump.last);
+      if (wait <= 0) {
+        if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
         bump.last = now;
         setTick((n) => n + 1);
+      } else if (!tickTimer) {
+        tickTimer = setTimeout(() => {
+          tickTimer = null;
+          bump.last = Date.now();
+          setTick((n) => n + 1);
+        }, wait);
       }
     };
 
@@ -100,7 +125,7 @@ export default function Editor({
         langFor(path),
         fontSizeComp.of(EditorView.theme({ '&': { fontSize: `${settings.fontSize || 13}px` } })),
         wrapComp.of(settings.wordWrap ? EditorView.lineWrapping : []),
-        tabComp.of([EditorState.tabSize.of(settings.tabSize || 2), indentUnit.of(' '.repeat(settings.tabSize || 2))]),
+        tabComp.of([EditorState.tabSize.of(tabWidth), indentUnit.of(' '.repeat(tabWidth))]),
         lineNumComp.of(settings.lineNumbers === false ? [] : [lineNumbers(), highlightActiveLineGutter()]),
         themeComp.of(cmTheme(settings.theme || 'dark-plus')),
         yCollab(ytext, awareness),
@@ -112,7 +137,7 @@ export default function Editor({
             const line = u.state.doc.lineAt(sel.head);
             cursorRef.current?.({ line: line.number, col: sel.head - line.from + 1 });
             const selected = Math.abs(sel.to - sel.from);
-            const linesSel = selected ? u.state.doc.lineAt(sel.to).number - line.number + 1 : 0;
+            const linesSel = selected ? u.state.doc.lineAt(sel.to).number - u.state.doc.lineAt(sel.from).number + 1 : 0;
             selectionRef.current?.(selected ? { chars: selected, lines: linesSel } : null);
             if (u.docChanged) {
               requestTick();
@@ -125,12 +150,19 @@ export default function Editor({
     });
     const v = new EditorView({ state, parent: hostRef.current });
     viewRef.current = v;
+    lastAnnKeyRef.current = '';
+    lastLiveKeyRef.current = '';
     setView(v);
     readyRef.current?.(path, v);
     symbolsRef.current?.(extractSymbols(v.state.doc.toString()));
     return () => {
+      if (symTimerRef.current) { clearTimeout(symTimerRef.current); symTimerRef.current = null; }
+      if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+      disposeRef.current?.(path, v);
       try { v.destroy(); } catch { /* ignore */ }
       viewRef.current = null;
+      lastAnnKeyRef.current = '';
+      lastLiveKeyRef.current = '';
       setView(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -144,7 +176,7 @@ export default function Editor({
   // ---------- live settings reconfiguration ----------
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
+    if (!v || v.isDestroyed) return;
     v.dispatch({
       effects: fontSizeComp.reconfigure(EditorView.theme({ '&': { fontSize: `${settings.fontSize || 13}px` } })),
     });
@@ -152,45 +184,56 @@ export default function Editor({
 
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
+    if (!v || v.isDestroyed) return;
     v.dispatch({ effects: wrapComp.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []) });
   }, [settings.wordWrap]);
 
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
+    if (!v || v.isDestroyed) return;
+    const tabWidth = safeTabSize(settings.tabSize);
     v.dispatch({
       effects: tabComp.reconfigure([
-        EditorState.tabSize.of(settings.tabSize || 2),
-        indentUnit.of(' '.repeat(settings.tabSize || 2)),
+        EditorState.tabSize.of(tabWidth),
+        indentUnit.of(' '.repeat(tabWidth)),
       ]),
     });
   }, [settings.tabSize]);
 
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
+    if (!v || v.isDestroyed) return;
     v.dispatch({ effects: lineNumComp.reconfigure(settings.lineNumbers === false ? [] : [lineNumbers(), highlightActiveLineGutter()]) });
   }, [settings.lineNumbers]);
 
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
+    if (!v || v.isDestroyed) return;
     v.dispatch({ effects: themeComp.reconfigure(cmTheme(settings.theme || 'dark-plus')) });
   }, [settings.theme]);
 
   // Pin agent callouts on their lines.
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
-    applyAnnotations(v, annotations || []);
+    if (!v || v.isDestroyed) return;
+    const list = annotations || [];
+    const key = list.map((a) => `${a.id ?? ''}:${a.line ?? ''}:${a.text ?? ''}:${a.color ?? ''}`).join('|');
+    if (key === lastAnnKeyRef.current) return;
+    lastAnnKeyRef.current = key;
+    applyAnnotations(v, list);
   }, [annotations, view]);
 
   // Paint the latest remote edit for this file with its author's colour.
   useEffect(() => {
     const v = viewRef.current;
-    if (!v) return;
-    if (liveMark?.ranges?.length) applyLiveRanges(v, liveMark);
+    if (!v || v.isDestroyed) return;
+    const hasRanges = !!liveMark?.ranges?.length;
+    const key = hasRanges
+      ? `${liveMark.id ?? ''}:${liveMark.peer?.clientId ?? ''}:${liveMark.peer?.color ?? ''}:${liveMark.peer?.name ?? ''}:${liveMark.ranges.map((r) => `${r.from}-${r.to}`).join(',')}`
+      : '';
+    if (key === lastLiveKeyRef.current) return;
+    lastLiveKeyRef.current = key;
+    if (hasRanges) applyLiveRanges(v, liveMark);
     else clearLiveRanges(v);
   }, [liveMark, view]);
 
@@ -198,12 +241,7 @@ export default function Editor({
     <div className="editor-wrap">
       <div className="editor-host" ref={hostRef} />
       {settings.minimap !== false && view ? (
-        <Minimap view={view} tick={tick} theme={{
-          miniCode: th.kind === 'dark' ? '#7d8590' : '#a0a0a0',
-          miniComment: th.tokens.comment,
-          miniString: th.tokens.string,
-          miniKeyword: th.tokens.control,
-        }} />
+        <Minimap view={view} tick={tick} theme={minimapTheme} />
       ) : null}
     </div>
   );

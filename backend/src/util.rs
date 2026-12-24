@@ -44,6 +44,35 @@ pub fn rand_frag(len: usize) -> String {
         .collect()
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Room-name sanitiser: only [a-zA-Z0-9_-], max 40 chars, default "studio".
 pub fn sanitize_room(name: &str) -> String {
     let filtered: String = name
@@ -51,16 +80,26 @@ pub fn sanitize_room(name: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
     let trimmed = filtered.as_str();
-    if trimmed.len() > 40 {
+    let out = if trimmed.len() > 40 {
         trimmed[..40].to_string()
     } else {
-        let out = trimmed.to_string();
-        if out.is_empty() {
-            "studio".to_string()
-        } else {
-            out
-        }
+        trimmed.to_string()
+    };
+    if out.is_empty() || is_windows_reserved_name(&out) {
+        "studio".to_string()
+    } else {
+        out
     }
+}
+
+/// Validate a CSS hex color (`#RGB` or `#RRGGBB`).
+pub fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'#') {
+        return false;
+    }
+    let hex = &bytes[1..];
+    (hex.len() == 3 || hex.len() == 6) && hex.iter().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Base64 (standard alphabet) encode/decode used by the room event log.
@@ -94,7 +133,7 @@ pub fn hex_encode(data: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.is_ascii() || s.len() % 2 != 0 {
         return None;
     }
     (0..s.len() / 2)
@@ -114,15 +153,29 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
+/// Validate a workspace-relative path: rejects empty paths, backslashes,
+/// NUL bytes, leading/trailing slashes, empty segments, `.` and `..`.
+pub fn is_valid_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') || rel.starts_with('/') {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 /// Path-join guard used by the runner and workspace tools: rejects absolute
-/// paths and any `..` segment, mirroring `safeJoin` in the Node server.
+/// paths, backslashes, NUL bytes, and any `.` or `..` segment, mirroring
+/// `safeJoin` in the Node server.
 pub fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.contains('\\') || rel.contains('\0') {
+        return None;
+    }
     let cleaned = rel.trim_start_matches('/');
     if cleaned.is_empty() {
         return Some(root.to_path_buf());
     }
     for seg in cleaned.split('/') {
-        if seg == ".." || seg.is_empty() {
+        if seg == ".." || seg == "." || seg.is_empty() {
             return None;
         }
     }
@@ -134,16 +187,54 @@ pub fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
-/// Atomic JSON write: temp file + rename, so a crash can never leave a
-/// half-written users/config file behind.
-pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
+/// Atomic JSON write with restrictive owner-only permissions (0600 on Unix),
+/// using a unique temp file + rename so concurrent writers never collide.
+pub fn atomic_write_secret_json(path: &Path, value: &Value) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    let data = serde_json::to_vec_pretty(value).unwrap_or_default();
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".to_string());
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", file_name, rand_u64()));
+    let data = serde_json::to_vec_pretty(value)?;
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Return the largest valid UTF-8 char boundary <= `idx` (stable replacement
+/// for `str::floor_char_boundary` on older Rust toolchains).
+pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 /// Read+parse a JSON file, returning None for missing/corrupt files.
@@ -157,14 +248,14 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// Character offset of a 1-based line (agents convert lines to indexes).
+/// UTF-8 byte offset of a 1-based line (matches `yrs` default `OffsetKind::Bytes`).
 pub fn offset_of_line(text: &str, line: u32) -> usize {
     if line <= 1 {
         return 0;
     }
     text.split('\n')
         .take((line - 1) as usize)
-        .map(|l| l.chars().count() + 1)
+        .map(|l| l.len() + 1)
         .sum()
 }
 
@@ -204,7 +295,15 @@ mod tests {
     fn sanitize() {
         assert_eq!(sanitize_room("héllo world!"), "hlloworld");
         assert_eq!(sanitize_room(""), "studio");
+        assert_eq!(sanitize_room("CON"), "studio");
+        assert_eq!(sanitize_room("nul"), "studio");
+        assert_eq!(sanitize_room("com1"), "studio");
+        assert_eq!(sanitize_room("LPT9"), "studio");
         assert_eq!(sanitize_room(&"a".repeat(60)).len(), 40);
+        assert!(is_valid_hex_color("#fff"));
+        assert!(is_valid_hex_color("#4f8cff"));
+        assert!(!is_valid_hex_color("red"));
+        assert!(!is_valid_hex_color("#12345"));
     }
 
     #[test]
@@ -212,13 +311,29 @@ mod tests {
         let root = Path::new("/tmp/x");
         assert!(safe_join(root, "a/b.js").is_some());
         assert!(safe_join(root, "../etc/passwd").is_none());
+        assert!(safe_join(root, "a/./b.js").is_none());
+        assert!(safe_join(root, "a\\b.js").is_none());
+        assert!(safe_join(root, "a\0b.js").is_none());
         // Node parity: leading slashes are stripped, so "/abs" resolves to root/abs
         assert!(safe_join(root, "/abs").is_some());
+        assert!(is_valid_rel_path("src/main.rs"));
+        assert!(!is_valid_rel_path(""));
+        assert!(!is_valid_rel_path("/abs"));
+        assert!(!is_valid_rel_path("a/../b"));
+    }
+
+    #[test]
+    fn utf8_offsets() {
+        let s = "a — b\nnext";
+        assert_eq!(offset_of_line(s, 1), 0);
+        assert_eq!(offset_of_line(s, 2), "a — b\n".len());
+        assert_eq!(floor_char_boundary(s, 3), 2); // inside 3-byte '—'
     }
 
     #[test]
     fn hex_roundtrip() {
         let data = vec![0, 1, 255, 16];
         assert_eq!(hex_decode(&hex_encode(&data)).unwrap(), data);
+        assert!(hex_decode("éé").is_none());
     }
 }

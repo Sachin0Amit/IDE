@@ -43,7 +43,7 @@ export function PresenceBar({ cursors = [], followingId, onFollow, onUnfollow })
       </div>
       <span className="presence-label">
         {followingId ? (
-          <>following <b>{unique.find((c) => c.clientId === followingId)?.name}</b></>
+          <>following <b>{unique.find((c) => c.clientId === followingId)?.name || 'peer'}</b></>
         ) : (
           summarizeCursors(unique)
         )}
@@ -62,11 +62,16 @@ export function PresenceBar({ cursors = [], followingId, onFollow, onUnfollow })
 
 // ---------- floating "who is editing" chip ----------
 export function EditingChip({ typing, cursors = [], agentBusy, aiPeer, activePath }) {
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const iv = setInterval(() => setNow(Date.now()), 700);
-    return () => clearInterval(iv);
-  }, []);
+    if (!typing?.until) return undefined;
+    const current = Date.now();
+    setNow(current);
+    const remaining = typing.until - current;
+    if (remaining <= 0) return undefined;
+    const t = setTimeout(() => setNow(Date.now()), remaining + 16);
+    return () => clearTimeout(t);
+  }, [typing?.until]);
 
   if (!activePath) return null;
 
@@ -86,7 +91,7 @@ export function EditingChip({ typing, cursors = [], agentBusy, aiPeer, activePat
     <div className={`editing-chip ${mode === 'agent' || peer.ai ? 'ai' : ''}`}>
       <PeerAvatar name={peer.name} color={peer.color} ai={peer.ai} size="sm" />
       <span className="editing-name">
-        {mode === 'agent' ? 'AI Agent is working' : `${peer.name} is editing`}
+        {mode === 'agent' ? `${peer.name || 'AI Agent'} is working` : `${peer.name} is editing`}
       </span>
       {line ? <span className="editing-file">line {line}</span> : <span className="editing-file">{activePath.split('/').pop()}</span>}
       {mode === 'editing' || mode === 'agent' ? (

@@ -3,28 +3,30 @@
 import { useMemo, useState } from 'react';
 import {
   FileChip, IconSearch, IconCaseSensitive, IconWholeWord, IconRegex,
-  IconChevronRight, IconClose, IconPencil,
+  IconChevronRight, IconClose, IconPencil, IconCollapseAll,
 } from './Icons.jsx';
+
+const MAX_FILES = 40;
+const MAX_HITS_PER_FILE = 60;
 
 // VS Code global search across the live CRDT workspace:
 // case / whole-word / regex toggles, live results, replace-all per file.
 function buildMatcher(query, opts) {
-  const q = query.trim();
-  if (!q) return null;
+  if (!query) return null;
   if (opts.regex) {
     try {
-      const flags = opts.caseSensitive ? 'g' : 'gi';
-      return { re: new RegExp(q, flags), error: null };
+      const flags = opts.caseSensitive ? 'gm' : 'gim';
+      return { re: new RegExp(query, flags), error: null };
     } catch (e) {
       return { re: null, error: e.message };
     }
   }
-  const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const esc = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const body = opts.wholeWord ? `\\b${esc}\\b` : esc;
   return { re: new RegExp(body, opts.caseSensitive ? 'g' : 'gi'), error: null };
 }
 
-export default function SearchView({ query, setQuery, content, onOpen, onJump, onReplaceAll }) {
+export default function SearchView({ query, setQuery, content, onOpen, onJump, onWriteFile }) {
   const [caseSensitive, setCase] = useState(false);
   const [wholeWord, setWhole] = useState(false);
   const [useRegex, setRegex] = useState(false);
@@ -32,59 +34,122 @@ export default function SearchView({ query, setQuery, content, onOpen, onJump, o
   const [replaceText, setReplaceText] = useState('');
   const [collapsed, setCollapsed] = useState(() => new Set());
 
-  const opts = { caseSensitive, wholeWord, regex: useRegex };
-  const matcher = useMemo(() => buildMatcher(query, opts), [query, caseSensitive, wholeWord, useRegex]);
+  const matcher = useMemo(
+    () => buildMatcher(query, { caseSensitive, wholeWord, regex: useRegex }),
+    [query, caseSensitive, wholeWord, useRegex]
+  );
 
-  const results = useMemo(() => {
-    if (!matcher?.re || !matcher.error) {
-      if (!query.trim() || !matcher?.re) return [];
-    }
-    if (!matcher?.re) return [];
+  const { results, filesTruncated, hitsTruncated } = useMemo(() => {
+    if (!query || !matcher?.re) return { results: [], filesTruncated: false, hitsTruncated: false };
     const out = [];
+    let fTrunc = false;
+    let hTrunc = false;
     for (const [path, text] of Object.entries(content || {})) {
       const lines = String(text).split('\n');
       const hits = [];
-      for (let i = 0; i < lines.length && hits.length < 60; i++) {
+      for (let i = 0; i < lines.length; i++) {
         matcher.re.lastIndex = 0;
-        if (matcher.re.test(lines[i])) hits.push({ line: i + 1, text: lines[i] });
+        if (matcher.re.test(lines[i])) {
+          if (hits.length >= MAX_HITS_PER_FILE) {
+            hTrunc = true;
+            break;
+          }
+          hits.push({ line: i + 1, text: lines[i] });
+        }
       }
-      if (hits.length) out.push({ path, hits, count: hits.length });
-      if (out.length > 40) break;
+      if (hits.length) {
+        if (out.length >= MAX_FILES) {
+          fTrunc = true;
+          break;
+        }
+        out.push({ path, hits, count: hits.length });
+      }
     }
-    return out;
+    return { results: out, filesTruncated: fTrunc, hitsTruncated: hTrunc };
   }, [matcher, query, content]);
 
   const total = results.reduce((a, r) => a + r.count, 0);
   const fileCount = results.length;
+  const allCollapsed = results.length > 0 && results.every((r) => collapsed.has(r.path));
 
   const renderHighlighted = (text) => {
-    if (!matcher?.re) return text;
-    matcher.re.lastIndex = 0;
-    const parts = [];
-    let last = 0;
-    let m;
-    while ((m = matcher.re.exec(text))) {
-      if (m[0].length === 0) break;
-      if (m.index > last) parts.push(text.slice(last, m.index));
-      parts.push(<mark key={m.index}>{m[0]}</mark>);
-      last = m.index + m[0].length;
+    const raw = String(text);
+    const leadTrim = raw.length - raw.trimStart().length;
+    if (!matcher?.re) {
+      const trimmed = raw.slice(leadTrim);
+      return trimmed.length > 120 ? `${trimmed.slice(0, 120)}…` : trimmed;
     }
-    parts.push(text.slice(last));
+    const re = new RegExp(matcher.re.source, matcher.re.flags);
+    const spans = [];
+    let m;
+    while ((m = re.exec(raw)) && spans.length < 200) {
+      if (m[0].length === 0) {
+        re.lastIndex = m.index + 1;
+        if (re.lastIndex > raw.length) break;
+        continue;
+      }
+      spans.push([m.index, m.index + m[0].length]);
+    }
+    if (!spans.length) {
+      const trimmed = raw.slice(leadTrim);
+      return trimmed.length > 120 ? `${trimmed.slice(0, 120)}…` : trimmed;
+    }
+    const firstStart = spans[0][0];
+    let winStart = leadTrim;
+    if (firstStart > leadTrim + 90) winStart = Math.max(0, firstStart - 30);
+    const winEnd = Math.min(raw.length, winStart + 120);
+    const parts = [];
+    if (winStart > leadTrim) parts.push('…');
+    let last = winStart;
+    for (const [s, e] of spans) {
+      if (e <= winStart) continue;
+      if (s >= winEnd) break;
+      const cs = Math.max(s, winStart);
+      const ce = Math.min(e, winEnd);
+      if (cs > last) parts.push(raw.slice(last, cs));
+      parts.push(<mark key={cs}>{raw.slice(cs, ce)}</mark>);
+      last = ce;
+    }
+    if (last < winEnd) parts.push(raw.slice(last, winEnd));
+    if (winEnd < raw.length) parts.push('…');
     return parts;
   };
 
   const replaceInText = (text) => {
     if (!matcher?.re) return text;
-    matcher.re.lastIndex = 0;
-    try { return String(text).replace(matcher.re, () => replaceText); } catch { return text; }
+    try {
+      const re = new RegExp(matcher.re.source, matcher.re.flags);
+      return String(text).replace(re, (match) => (match.length === 0 ? match : replaceText));
+    } catch { return text; }
+  };
+
+  const toggleAllCollapsed = () => {
+    if (allCollapsed) setCollapsed(new Set());
+    else setCollapsed(new Set(results.map((r) => r.path)));
+  };
+
+  const onSearchKeyDown = (e) => {
+    if (!e.altKey || e.ctrlKey || e.metaKey) return;
+    const k = e.key.toLowerCase();
+    if (k === 'c') { e.preventDefault(); e.stopPropagation(); setCase((v) => !v); }
+    else if (k === 'w') { e.preventDefault(); e.stopPropagation(); setWhole((v) => !v); }
+    else if (k === 'r') { e.preventDefault(); e.stopPropagation(); setRegex((v) => !v); }
   };
 
   return (
-    <div className="view">
+    <div className="view search-view" onKeyDown={onSearchKeyDown}>
       <div className="view-head">
         <span>Search</span>
         <div className="view-actions">
-          <button className="icon-btn sm" title="Refresh" onClick={() => setQuery(query + '')}><IconSearch width={14} height={14} /></button>
+          <button
+            className="icon-btn sm"
+            title={allCollapsed ? 'Expand All' : 'Collapse All'}
+            aria-label={allCollapsed ? 'Expand All' : 'Collapse All'}
+            disabled={results.length === 0}
+            onClick={toggleAllCollapsed}
+          >
+            <IconCollapseAll width={14} height={14} />
+          </button>
         </div>
       </div>
       <div className="search-controls">
@@ -98,9 +163,9 @@ export default function SearchView({ query, setQuery, content, onOpen, onJump, o
               onChange={(e) => setQuery(e.target.value)}
               spellCheck={false}
             />
-            {query ? <button className="icon-btn sm" title="Clear" onClick={() => setQuery('')}><IconClose width={12} height={12} /></button> : null}
+            {query ? <button className="icon-btn sm" title="Clear" aria-label="Clear search" onClick={() => setQuery('')}><IconClose width={12} height={12} /></button> : null}
           </div>
-          <button className="stoggle" title="Preserve Case" onClick={() => setShowReplace((v) => !v)} style={{ color: showReplace ? 'var(--accent)' : undefined }}>
+          <button className="stoggle" title="Toggle Replace" aria-label="Toggle Replace" onClick={() => setShowReplace((v) => !v)} style={{ color: showReplace ? 'var(--accent)' : undefined }}>
             <IconChevronRight width={14} height={14} style={{ transform: showReplace ? 'rotate(90deg)' : undefined, transition: 'transform .1s' }} />
           </button>
         </div>
@@ -118,21 +183,23 @@ export default function SearchView({ query, setQuery, content, onOpen, onJump, o
           </div>
         ) : null}
         <div className="search-toggles">
-          <button className={`stoggle ${caseSensitive ? 'on' : ''}`} title="Match Case (Alt+C)" onClick={() => setCase((v) => !v)}><IconCaseSensitive width={15} height={15} /></button>
-          <button className={`stoggle ${wholeWord ? 'on' : ''}`} title="Match Whole Word (Alt+W)" onClick={() => setWhole((v) => !v)}><IconWholeWord width={15} height={15} /></button>
-          <button className={`stoggle ${useRegex ? 'on' : ''}`} title="Use Regular Expression (Alt+R)" onClick={() => setRegex((v) => !v)}><IconRegex width={15} height={15} /></button>
+          <button className={`stoggle ${caseSensitive ? 'on' : ''}`} title="Match Case (Alt+C)" aria-label="Match Case" aria-pressed={caseSensitive} onClick={() => setCase((v) => !v)}><IconCaseSensitive width={15} height={15} /></button>
+          <button className={`stoggle ${wholeWord ? 'on' : ''}`} title="Match Whole Word (Alt+W)" aria-label="Match Whole Word" aria-pressed={wholeWord} onClick={() => setWhole((v) => !v)}><IconWholeWord width={15} height={15} /></button>
+          <button className={`stoggle ${useRegex ? 'on' : ''}`} title="Use Regular Expression (Alt+R)" aria-label="Use Regular Expression" aria-pressed={useRegex} onClick={() => setRegex((v) => !v)}><IconRegex width={15} height={15} /></button>
         </div>
       </div>
 
       {matcher?.error ? <div className="search-summary" style={{ color: 'var(--err)' }}>Invalid pattern: {matcher.error}</div> : null}
-      {query.trim() && !matcher?.error ? (
+      {query && !matcher?.error ? (
         <div className="search-summary">
           {total === 0 ? 'No results found' : `${total} result${total > 1 ? 's' : ''} in ${fileCount} file${fileCount > 1 ? 's' : ''}`}
+          {filesTruncated ? ` (showing first ${MAX_FILES} files)` : ''}
+          {hitsTruncated ? ` (capped at ${MAX_HITS_PER_FILE} lines/file)` : ''}
         </div>
       ) : null}
 
       <div className="search-results">
-        {query.trim().length === 0 ? <div className="view-empty">Type to search across all workspace files.</div> : null}
+        {!query ? <div className="view-empty">Type to search across all workspace files.</div> : null}
         {results.map((r) => {
           const isCollapsed = collapsed.has(r.path);
           return (
@@ -157,7 +224,7 @@ export default function SearchView({ query, setQuery, content, onOpen, onJump, o
                   onClick={() => { onOpen(r.path); onJump(r.path, h.line); }}
                 >
                   <span className="search-line">Ln {h.line}</span>
-                  <span className="search-text" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{renderHighlighted(h.text.trim().slice(0, 120))}</span>
+                  <span className="search-text" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{renderHighlighted(h.text)}</span>
                 </div>
               )) : null}
               {showReplace && !isCollapsed ? (

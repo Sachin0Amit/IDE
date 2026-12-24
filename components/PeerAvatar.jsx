@@ -9,15 +9,18 @@ export default function PeerAvatar({
   name = 'Guest', color = '#7c6bff', ai = false, size = 'md',
   live = false, dot = false, onClick, title, style, className = '',
 }) {
+  const cleaned = String(name ?? '').trim();
   const initials = ai
     ? <IconSparkle width={size === 'lg' ? 14 : size === 'sm' ? 9 : 11} height={size === 'lg' ? 14 : size === 'sm' ? 9 : 11} />
-    : String(name || '?').trim().slice(0, 2).toUpperCase();
+    : (cleaned || '?').slice(0, 2).toUpperCase();
+  const label = title || `${cleaned || (ai ? 'AI agent' : 'Guest')}${ai ? ' (AI agent)' : ''}`;
 
   return (
     <span
       className={`peer-avatar ${size} ${ai ? 'ai' : ''} ${live ? 'live' : ''} ${onClick ? 'clickable' : ''} ${className}`}
       style={{ '--peer-color': color, ...style }}
-      title={title || `${name}${ai ? ' (AI agent)' : ''}`}
+      title={label}
+      aria-label={ai || onClick ? label : undefined}
       onClick={onClick}
       role={onClick ? 'button' : undefined}
       tabIndex={onClick ? 0 : undefined}

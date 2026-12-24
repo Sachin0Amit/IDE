@@ -8,7 +8,13 @@ import PeerAvatar from './PeerAvatar';
 export function VoiceJoinButton({ joined, onJoin, onLeave, count = 0 }) {
   if (joined) return null;
   return (
-    <button className="sb-item" title="Join the room voice call" onClick={onJoin}>
+    <button
+      type="button"
+      className="sb-item"
+      title="Join the room voice call"
+      aria-label={count > 0 ? `Join voice call (${count} on call)` : 'Join voice call'}
+      onClick={onJoin}
+    >
       <IconMic width={13} height={13} />
       {count > 0 ? `voice (${count})` : 'voice'}
     </button>
@@ -37,13 +43,22 @@ export default function VoicePanel({ voice, onJoin, onLeave, onToggleMute, selfU
         {voice.muted ? 'muted' : 'live'} · {peers.length + 1} on call
       </span>
       <button
+        type="button"
         className={`icon-btn ${voice.muted ? 'on' : ''}`}
         title={voice.muted ? 'Unmute' : 'Mute your microphone'}
+        aria-label={voice.muted ? 'Unmute microphone' : 'Mute microphone'}
+        aria-pressed={!!voice.muted}
         onClick={onToggleMute}
       >
         {voice.muted ? <IconMicOff width={13} height={13} /> : <IconMic width={13} height={13} />}
       </button>
-      <button className="icon-btn danger" title="Leave the voice call" onClick={onLeave}>
+      <button
+        type="button"
+        className="icon-btn danger"
+        title="Leave the voice call"
+        aria-label="Leave voice call"
+        onClick={onLeave}
+      >
         <IconClose width={13} height={13} />
       </button>
     </div>

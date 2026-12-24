@@ -164,7 +164,20 @@ async fn api_agent(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
 async fn api_terminal(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     let b = parse_body(&body);
     let room = app.get_room(&s(&b, "room"));
-    let result = terminal::run_terminal_command(&room, &s(&b, "cmd")).await;
+    let cmd = s(&b, "cmd");
+    let actor = {
+        let n = s(&b, "name");
+        if n.trim().is_empty() { "user".to_string() } else { truncate_chars(n.trim(), 24) }
+    };
+    let mut result = terminal::run_terminal_command(&room, &cmd).await;
+    if !cmd.trim().is_empty() {
+        let output = result.get("output").and_then(|o| o.as_str()).unwrap_or("");
+        let clear = result.get("clear").and_then(|c| c.as_bool()).unwrap_or(false);
+        let entry = room.record_terminal(&actor, cmd.trim(), output, clear);
+        if let Some(o) = result.as_object_mut() {
+            o.insert("entry".into(), entry);
+        }
+    }
     Json(result).into_response()
 }
 
@@ -283,23 +296,33 @@ async fn auth_me(State(app): State<Arc<AppState>>, headers: axum::http::HeaderMa
 
 async fn auth_register(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     let b = parse_body(&body);
-    match app.auth.register(&s(&b, "username"), &s(&b, "password")) {
-        Ok(user) => {
+    let username = s(&b, "username");
+    let password = s(&b, "password");
+    let app_for_task = app.clone();
+    let res = tokio::task::spawn_blocking(move || app_for_task.auth.register(&username, &password)).await;
+    match res {
+        Ok(Ok(user)) => {
             let name = user["username"].as_str().unwrap_or("").to_string();
             with_cookie(json!({ "ok": true, "user": user }), app.auth.session_cookie(&name))
         }
-        Err(error) => Json(json!({ "ok": false, "error": error })).into_response(),
+        Ok(Err(error)) => Json(json!({ "ok": false, "error": error })).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "auth worker failed"),
     }
 }
 
 async fn auth_login(State(app): State<Arc<AppState>>, body: Bytes) -> Response {
     let b = parse_body(&body);
-    match app.auth.login(&s(&b, "username"), &s(&b, "password")) {
-        Ok(user) => {
+    let username = s(&b, "username");
+    let password = s(&b, "password");
+    let app_for_task = app.clone();
+    let res = tokio::task::spawn_blocking(move || app_for_task.auth.login(&username, &password)).await;
+    match res {
+        Ok(Ok(user)) => {
             let name = user["username"].as_str().unwrap_or("").to_string();
             with_cookie(json!({ "ok": true, "user": user }), app.auth.session_cookie(&name))
         }
-        Err(error) => Json(json!({ "ok": false, "error": error })).into_response(),
+        Ok(Err(error)) => Json(json!({ "ok": false, "error": error })).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "auth worker failed"),
     }
 }
 

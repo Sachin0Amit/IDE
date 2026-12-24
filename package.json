@@ -2,7 +2,6 @@
   "name": "cloudstudio-ide",
   "version": "1.0.0",
   "description": "Real-time collaborative IDE in the browser: multi-agent AI peers with live cursors, multi-provider model routing, local bridge for your own filesystem, CRDT editing, terminal, diff, checkpoints and replay. Backend in Rust.",
-  "main": "index.js",
   "scripts": {
     "dev": "node server.mjs",
     "build": "node scripts/export-build.mjs",
@@ -10,6 +9,7 @@
     "build:rust": "cargo build --release --manifest-path backend/Cargo.toml",
     "start": "node scripts/start.mjs",
     "start:node": "NODE_ENV=production node server.mjs",
+    "build:desktop": "node scripts/build-desktop.mjs",
     "bridge": "node bridge/local-bridge.mjs"
   },
   "keywords": [],

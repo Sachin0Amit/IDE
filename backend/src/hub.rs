@@ -15,8 +15,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::sync::Notify;
 
 pub async fn ws_route(
     State(app): State<Arc<AppState>>,
@@ -24,18 +25,67 @@ pub async fn ws_route(
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !app.ws_slot_available(addr.ip()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "too many sockets from this address").into_response();
-    }
-    let room = app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio"));
-    let raw_name = q.get("name").cloned().unwrap_or_else(|| "Guest".into());
-    let name = truncate_chars(raw_name.trim(), 24);
-    let color = q.get("color").cloned().unwrap_or_else(|| "#4f8cff".into());
     let is_bridge = q.get("bridge").map(|v| v == "1").unwrap_or(false);
-    ws.on_upgrade(move |socket| async move {
-        run_socket(app.clone(), socket, room, name, color, is_bridge).await;
-        app.release_ws_slot(addr.ip());
-    })
+    if is_bridge {
+        let allow_open = std::env::var("CS_ALLOW_OPEN_BRIDGE")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        match std::env::var("BRIDGE_TOKEN").ok().filter(|s| !s.is_empty()) {
+            Some(expected) => {
+                let got = q.get("token").map(|s| s.as_str()).unwrap_or("");
+                if !crate::util::constant_time_eq(got.as_bytes(), expected.as_bytes()) {
+                    return (StatusCode::FORBIDDEN, "invalid bridge token").into_response();
+                }
+            }
+            None if !allow_open => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "bridge disabled (set BRIDGE_TOKEN or CS_ALLOW_OPEN_BRIDGE=1)",
+                )
+                    .into_response();
+            }
+            None => {}
+        }
+    }
+    let slot_guard = match app.acquire_ws_slot(addr.ip()) {
+        Some(g) => g,
+        None => {
+            return (StatusCode::TOO_MANY_REQUESTS, "too many sockets from this address").into_response();
+        }
+    };
+    let room = match app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio")) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let raw_name = q.get("name").cloned().unwrap_or_else(|| "Guest".into());
+    let trimmed_name = raw_name.trim();
+    let name = if trimmed_name.is_empty() {
+        "Guest".to_string()
+    } else {
+        truncate_chars(trimmed_name, 24)
+    };
+    let raw_color = q.get("color").map(|s| s.trim()).unwrap_or("");
+    let color = if crate::util::is_valid_hex_color(raw_color) {
+        raw_color.to_string()
+    } else {
+        "#4f8cff".to_string()
+    };
+    ws.max_message_size(1_000_000)
+        .max_frame_size(1_000_000)
+        .on_upgrade(move |socket| async move {
+            let _guard = slot_guard;
+            run_socket(app.clone(), socket, room, name, color, is_bridge).await;
+        })
+}
+
+async fn send_ws(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    msg: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), ws_tx.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn run_socket(
@@ -46,7 +96,8 @@ async fn run_socket(
     color: String,
     is_bridge: bool,
 ) {
-    let (tx, mut rx): (UnboundedSender<OutMsg>, UnboundedReceiver<OutMsg>) = unbounded_channel();
+    let (tx, mut rx) = mpsc::channel::<OutMsg>(256);
+    let disconnect = Arc::new(Notify::new());
     let conn_id = app.next_conn_id();
     room.add_conn(ConnInfo {
         conn_id,
@@ -54,23 +105,29 @@ async fn run_socket(
         color: color.clone(),
         client_id: None,
         tx: tx.clone(),
+        disconnect: disconnect.clone(),
     });
     if is_bridge {
         room.attach_bridge(conn_id);
-        let _ = tx.send(OutMsg::Txt(json!({ "t": "bridge-ack", "room": room.name }).to_string()));
+        let _ = tx.try_send(OutMsg::Txt(json!({ "t": "bridge-ack", "room": room.name }).to_string()));
     }
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_pong = Instant::now();
 
     loop {
         tokio::select! {
+            _ = disconnect.notified() => {
+                let _ = send_ws(&mut ws_tx, Message::Close(None)).await;
+                break;
+            }
             out = rx.recv() => {
                 match out {
-                    Some(OutMsg::Bin(b)) => { if ws_tx.send(Message::Binary(b)).await.is_err() { break } }
-                    Some(OutMsg::Txt(t)) => { if ws_tx.send(Message::Text(t)).await.is_err() { break } }
-                    Some(OutMsg::Close) => { let _ = ws_tx.send(Message::Close(None)).await; break }
+                    Some(OutMsg::Bin(b)) => { if !send_ws(&mut ws_tx, Message::Binary(b)).await { break } }
+                    Some(OutMsg::Txt(t)) => { if !send_ws(&mut ws_tx, Message::Text(t)).await { break } }
+                    Some(OutMsg::Close) => { let _ = send_ws(&mut ws_tx, Message::Close(None)).await; break }
                     None => break,
                 }
             }
@@ -79,13 +136,18 @@ async fn run_socket(
                     None => break,
                     Some(Ok(Message::Text(text))) => { if handle_text(&room, conn_id, &text, is_bridge) { break } }
                     Some(Ok(Message::Binary(bytes))) => handle_binary(&room, conn_id, &bytes),
+                    Some(Ok(Message::Pong(_))) => { last_pong = Instant::now(); }
                     Some(Ok(Message::Close(_))) => break,
                     Some(Ok(_)) => {}
                     Some(Err(_e)) => break,
                 }
             }
             _ = ping.tick() => {
-                if ws_tx.send(Message::Ping(vec![9])).await.is_err() { break }
+                if last_pong.elapsed() > Duration::from_secs(65) {
+                    let _ = send_ws(&mut ws_tx, Message::Close(None)).await;
+                    break;
+                }
+                if !send_ws(&mut ws_tx, Message::Ping(vec![9])).await { break }
             }
         }
     }
@@ -134,6 +196,9 @@ fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool) -> b
     let t = msg.get("t").and_then(|v| v.as_str()).unwrap_or("");
 
     if is_bridge && t == "bridge-result" {
+        if !room.is_active_bridge(conn_id) {
+            return false;
+        }
         let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if let Some(reply) = room.take_bridge_pending(id) {
             // Node parity: ok defaults to true unless explicitly false
@@ -150,9 +215,9 @@ fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool) -> b
     match t {
         "register" => {
             if let Some(cid) = msg.get("clientId").and_then(|v| v.as_u64()) {
-                room.set_conn_client(conn_id, Some(cid));
-                room.register_client(cid);
-                room.send_presence();
+                if room.try_register_conn_client(conn_id, cid) {
+                    room.send_presence();
+                }
             }
         }
         "chat" => {
@@ -180,9 +245,17 @@ fn handle_text(room: &Arc<Room>, conn_id: u64, text: &str, is_bridge: bool) -> b
                 .unwrap_or_else(|| ("Guest".into(), "#4f8cff".into()));
             match kind {
                 "join" => {
-                    room.send_to_client(
-                        from,
-                        &json!({ "t": "voice", "kind": "members", "members": room.voice_members() }),
+                    let members: Vec<Value> = room
+                        .voice_members()
+                        .into_iter()
+                        .filter(|m| m.get("clientId").and_then(|v| v.as_u64()) != Some(from))
+                        .collect();
+                    room.send_to_conn(
+                        conn_id,
+                        OutMsg::Txt(
+                            json!({ "t": "voice", "kind": "members", "members": members })
+                                .to_string(),
+                        ),
                     );
                     room.voice_join(from, &name, &color);
                     room.broadcast_json(

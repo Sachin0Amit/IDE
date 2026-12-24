@@ -26,6 +26,12 @@ pub async fn run_terminal_command(room: &Room, raw_cmd: &str) -> serde_json::Val
                 "  node <file>     run a javascript file",
                 "  touch <file>    create an empty file",
                 "  rm <file>       delete a file",
+                "  mv <src> <dst>  rename or move a file",
+                "  cp <src> <dst>  copy a file",
+                "  head [-n N] <f> print first lines of a file",
+                "  tail [-n N] <f> print last lines of a file",
+                "  wc <file>       count lines, words and bytes",
+                "  grep <q> [file] search workspace files",
                 "  git status      working changes vs last checkpoint",
                 "  git log         checkpoint history",
                 "  echo <text>     echo text",
@@ -56,11 +62,12 @@ pub async fn run_terminal_command(room: &Room, raw_cmd: &str) -> serde_json::Val
             if arg.is_empty() {
                 return json!({ "output": "usage: touch <file>" });
             }
-            if room.file_paths().contains(&arg) {
-                return json!({ "output": format!("touch: {}: file exists", arg) });
+            let clean = arg.trim().trim_start_matches('/');
+            if room.file_paths().contains(&clean.to_string()) {
+                return json!({ "output": format!("touch: {}: file exists", clean) });
             }
-            match room.create_file(&arg) {
-                Ok(_) => json!({ "output": format!("created {}", arg) }),
+            match room.create_file(clean) {
+                Ok(p) => json!({ "output": format!("created {}", p) }),
                 Err(e) => json!({ "output": format!("touch: {}", e) }),
             }
         }
@@ -73,6 +80,108 @@ pub async fn run_terminal_command(room: &Room, raw_cmd: &str) -> serde_json::Val
             }
             room.delete_file(&arg);
             json!({ "output": format!("removed {}", arg) })
+        }
+        "mv" => {
+            if rest.len() < 2 {
+                return json!({ "output": "usage: mv <src> <dst>" });
+            }
+            match room.rename_file(&rest[0], &rest[1]) {
+                Ok(to) => json!({ "output": format!("moved {} -> {}", rest[0], to) }),
+                Err(e) => json!({ "output": format!("mv: {}", e) }),
+            }
+        }
+        "cp" => {
+            if rest.len() < 2 {
+                return json!({ "output": "usage: cp <src> <dst>" });
+            }
+            let src = &rest[0];
+            match room.copy_file(src, &rest[1]) {
+                Ok(dst) => json!({ "output": format!("copied {} -> {}", src, dst) }),
+                Err(e) => json!({ "output": format!("cp: {}", e) }),
+            }
+        }
+        "head" | "tail" => {
+            let mut n: usize = 10;
+            let mut target = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "-n" {
+                    if i + 1 >= rest.len() {
+                        return json!({ "output": format!("{}: option requires an argument -- 'n'", head) });
+                    }
+                    match rest[i + 1].parse::<usize>() {
+                        Ok(parsed) => n = parsed.min(500),
+                        Err(_) => {
+                            return json!({ "output": format!("{}: invalid number of lines: '{}'", head, rest[i + 1]) });
+                        }
+                    }
+                    i += 2;
+                } else {
+                    target = Some(rest[i].as_str());
+                    i += 1;
+                }
+            }
+            let path = match target {
+                Some(p) => p,
+                None => return json!({ "output": format!("usage: {} [-n N] <file>", head) }),
+            };
+            if !room.file_paths().contains(&path.to_string()) {
+                return json!({ "output": format!("{}: {}: no such file", head, path) });
+            }
+            let text = room.file_text(path);
+            let lines: Vec<&str> = text.lines().collect();
+            let slice = if head == "head" {
+                &lines[..lines.len().min(n)]
+            } else {
+                &lines[lines.len().saturating_sub(n)..]
+            };
+            json!({ "output": crate::util::truncate_chars(&slice.join("\n"), 8000) })
+        }
+        "wc" => {
+            if arg.is_empty() {
+                return json!({ "output": "usage: wc <file>" });
+            }
+            if !room.file_paths().contains(&arg) {
+                return json!({ "output": format!("wc: {}: no such file", arg) });
+            }
+            let text = room.file_text(&arg);
+            let lines = text.lines().count();
+            let words = text.split_whitespace().count();
+            let bytes = text.len();
+            json!({ "output": format!("{} lines  {} words  {} bytes  {}", lines, words, bytes, arg) })
+        }
+        "grep" => {
+            if rest.is_empty() {
+                return json!({ "output": "usage: grep <text> [file]" });
+            }
+            let query = &rest[0];
+            if query.is_empty() {
+                return json!({ "output": "grep: empty pattern" });
+            }
+            let target_files: Vec<String> = if rest.len() > 1 {
+                if !room.file_paths().contains(&rest[1]) {
+                    return json!({ "output": format!("grep: {}: no such file", rest[1]) });
+                }
+                vec![rest[1].clone()]
+            } else {
+                room.file_paths()
+            };
+            let mut hits = Vec::new();
+            for p in target_files {
+                let text = room.file_text(&p);
+                for (idx, line) in text.split('\n').enumerate() {
+                    if line.contains(query.as_str()) {
+                        hits.push(format!("{}:{}: {}", p, idx + 1, crate::util::truncate_chars(line, 160)));
+                        if hits.len() >= 100 {
+                            break;
+                        }
+                    }
+                }
+                if hits.len() >= 100 {
+                    break;
+                }
+            }
+            json!({ "output": if hits.is_empty() { "(no matches)".into() } else { hits.join("\n") } })
         }
         "git" => {
             let sub = rest.first().cloned().unwrap_or_default();
@@ -180,7 +289,16 @@ async fn exec_file(room: &Room, path: &str, forced: Option<&str>) -> serde_json:
         return json!({ "output": format!("run: {}: no such file", path) });
     }
     let language = match forced {
-        Some(l) => l.to_string(),
+        Some(l) => {
+            if let Some(detected) = language_for(path) {
+                if detected != l {
+                    return json!({
+                        "output": format!("run: {}: expected a {} file (detected {})", path, l, detected)
+                    });
+                }
+            }
+            l.to_string()
+        }
         None => match language_for(path) {
             Some(l) if l != "html" => l.to_string(),
             _ => return json!({ "output": format!("run: {}: unsupported file type", path) }),

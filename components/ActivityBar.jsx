@@ -2,7 +2,7 @@
 
 import {
   IconFiles, IconSearch, IconGitBranch, IconDebug, IconExtensions, IconHistory,
-  IconAccount, IconGear, IconSparkle, IconGear as Gear,
+  IconGear, IconSparkle,
 } from './Icons.jsx';
 
 // VS Code activity bar: explorer / search / scm / run / extensions / timeline,
@@ -26,6 +26,7 @@ export default function ActivityBar({
           key={id}
           className={`act ${view === id && sidebarOpen ? 'on' : ''}`}
           title={label}
+          aria-label={label}
           onClick={() => onView(id)}
         >
           <Icon width={24} height={24} />
@@ -33,10 +34,10 @@ export default function ActivityBar({
         </button>
       ))}
       <div className="act-spacer" />
-      <button className={`act ai ${agentOpen ? 'on' : ''}`} title="Agent Manager (Ctrl+Shift+A)" onClick={onToggleAgent}>
+      <button className={`act ai ${agentOpen ? 'on' : ''}`} title="Agent Manager (Ctrl+Shift+A)" aria-label="Agent Manager" onClick={onToggleAgent}>
         <IconSparkle width={24} height={24} />
       </button>
-      <button className="act" title={`Signed in as ${user?.name || 'peer'}`} onClick={onAccount}>
+      <button className="act" title={`Signed in as ${user?.name || 'peer'}`} aria-label={`Account: ${user?.name || 'peer'}`} onClick={onAccount}>
         <span style={{
           width: 26, height: 26, borderRadius: '50%', background: user?.color || '#007acc',
           color: '#fff', fontSize: 11, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -44,7 +45,7 @@ export default function ActivityBar({
           {(user?.name || 'P').slice(0, 2).toUpperCase()}
         </span>
       </button>
-      <button className="act" title="Manage (Settings, Keyboard Shortcuts)" onClick={onSettings}>
+      <button className="act" title="Manage (Settings, Keyboard Shortcuts)" aria-label="Settings" onClick={onSettings}>
         <IconGear width={24} height={24} />
       </button>
     </nav>

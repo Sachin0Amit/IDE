@@ -1,15 +1,46 @@
 // Room state: authoritative Y.Doc per room, event log (JSONL), checkpoints,
 // and a server-side Awareness mirror used for presence + AI cursor injection.
 import * as Y from 'yjs';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness.js';
+import { Awareness, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness.js';
 
-const DATA_DIR = path.join(process.cwd(), 'data', 'rooms');
+const BASE_DATA_DIR = process.env.CS_DATA_DIR
+  ? path.resolve(process.env.CS_DATA_DIR)
+  : path.join(process.env.CS_ROOT ? path.resolve(process.env.CS_ROOT) : process.cwd(), 'data');
+const DATA_DIR = path.join(BASE_DATA_DIR, 'rooms');
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const MAX_ROOMS = 200;
+const MAX_BRIDGE_OUTPUT = 256 * 1024;
+const RESERVED_WIN = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
 const b64 = (buf) => Buffer.from(buf).toString('base64');
 const unb64 = (s) => new Uint8Array(Buffer.from(s, 'base64'));
+
+function packBinary(prefix, payload) {
+  const msg = new Uint8Array(payload.length + 1);
+  msg[0] = prefix;
+  msg.set(payload, 1);
+  return msg;
+}
+
+function safeSend(sock, data) {
+  if (!sock || sock.readyState !== 1) return false;
+  try {
+    sock.send(data);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidPath(p) {
+  if (typeof p !== 'string') return false;
+  if (!p || p.length > 120 || p.includes('\\') || p.includes('\0')) return false;
+  return p.split('/').every((s) => !!s && s !== '.' && s !== '..');
+}
 
 const DEMO_FILES = {
   'hello.py': `# Welcome to CloudStudio — a real-time collaborative code editor\n# Open this same URL in another tab (or on your phone) and watch the cursors.\n#\n# Ask the AI peer to change this file from the Agent panel on the right.\n\ndef greet(name: str) -> str:\n    return f"Hello, {name}! Welcome to the collaborative sandbox."\n\n\ndef fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n\nif __name__ == "__main__":\n    print(greet("builder"))\n    print("fib(10) =", fib(10))\n`,
@@ -31,10 +62,12 @@ export class Room {
     this.bridge = null; // WebSocket to the user's local bridge, if any
     this.bridgePending = new Map(); // request id -> { resolve, reject, timer }
     this.approvals = new Map(); // approval id -> { resolve, timer, agentId, action }
+    this.approvalPolicy = 'ask';
     this.voice = new Map(); // clientId -> { name, color } (participants in the voice call)
+    this.lastActivity = Date.now();
     // Changes whenever the room is recreated (server restart). Clients use it
     // to detect that their local document belongs to a previous incarnation.
-    this.epoch = Math.random().toString(36).slice(2, 10);
+    this.epoch = crypto.randomBytes(6).toString('hex');
     // Client ids that legitimately own structs in this room. Used to reject
     // documents pushed by a page left over from a previous incarnation.
     this.knownClients = new Set([this.doc.clientID]);
@@ -49,12 +82,10 @@ export class Room {
       } catch { /* ignore */ }
       const actor = origin === 'ai' ? 'ai' : origin === 'system' ? 'system' : (origin && origin.name) || 'user';
       this.appendLog({ type: 'y', actor, u: b64(update) });
-      const msg = new Uint8Array(update.length + 1);
-      msg[0] = 0;
-      msg.set(update, 1);
+      const msg = packBinary(0, update);
       for (const sock of this.conns.keys()) {
         if (!(origin && origin.sock === sock)) {
-          try { sock.send(msg); } catch { /* ignore broken pipe */ }
+          safeSend(sock, msg);
         }
       }
     });
@@ -76,6 +107,7 @@ export class Room {
   }
 
   appendLog(entry) {
+    this.lastActivity = Date.now();
     const e = { id: this.nextId++, ts: Date.now(), ...entry };
     this.log.push(e);
     try { fs.appendFileSync(this.logPath, JSON.stringify(e) + '\n'); } catch { /* best effort */ }
@@ -104,14 +136,16 @@ export class Room {
   }
 
   filesSnapshot() {
-    const out = {};
+    const out = Object.create(null);
     for (const p of this.filePaths()) out[p] = this.fileText(p);
     return out;
   }
 
   createFile(p) {
     p = String(p || '').trim().replace(/^\/+/, '');
-    if (!p || p.includes('..') || p.length > 120) throw new Error('invalid file name');
+    if (!isValidPath(p)) {
+      throw new Error('invalid file name');
+    }
     this.doc.transact(() => {
       this.doc.getMap('files').set(p, 1);
       this.doc.getText(`file:${p}`);
@@ -127,13 +161,61 @@ export class Room {
     });
   }
 
+  renameFile(from, toRaw) {
+    const to = String(toRaw || '').trim().replace(/^\/+/, '');
+    if (!isValidPath(to)) {
+      throw new Error('invalid file name');
+    }
+    const files = this.doc.getMap('files');
+    if (!files.has(from)) throw new Error('source file not found');
+    if (files.has(to)) throw new Error('destination already exists');
+    this.doc.transact(() => {
+      const oldT = this.doc.getText(`file:${from}`);
+      const content = oldT.toString();
+      files.delete(from);
+      if (oldT.length > 0) oldT.delete(0, oldT.length);
+      files.set(to, 1);
+      if (content) this.doc.getText(`file:${to}`).insert(0, content);
+    });
+    return to;
+  }
+
+  terminalHistory(limit = 60) {
+    const n = Math.floor(Number(limit));
+    if (!Number.isFinite(n) || n <= 0) return [];
+    const out = [];
+    for (const e of this.log) {
+      if (e.type !== 'terminal') continue;
+      if (e.clear) { out.length = 0; continue; }
+      out.push({ id: e.id, ts: e.ts, actor: e.actor || 'user', cmd: e.cmd || '', output: e.output || '', clear: false });
+    }
+    return out.slice(-n);
+  }
+
+  recordTerminal(actor, cmd, output, clear = false) {
+    const e = this.appendLog({
+      type: 'terminal',
+      actor: String(actor || 'user').slice(0, 24),
+      cmd: String(cmd || '').slice(0, 500),
+      output: String(output || '').slice(0, 8000),
+      clear: !!clear,
+    });
+    const entry = { id: e.id, ts: e.ts, actor: e.actor, cmd: e.cmd, output: e.output, clear: !!clear };
+    this.broadcastJson({ t: 'terminal', entry });
+    return entry;
+  }
+
   // ---------- chat / events ----------
   chatHistory(limit = 100) {
+    const n = Math.floor(Number(limit));
+    if (!Number.isFinite(n) || n <= 0) return [];
     return this.log
       .filter((e) => e.type === 'chat' || e.type === 'agent-status' || e.type === 'exec')
-      .slice(-limit)
-      .map(({ id, ts, type, role, author, text, path, ok, output, durationMs }) => ({
-        id, ts, type, role, author, text, path, ok, output, durationMs,
+      .slice(-n)
+      .map(({ id, ts, type, role, author, actor, text, path: p, ok, timedOut, output, durationMs }) => ({
+        id, ts, type, role, author, actor, text, path: p, ok,
+        timedOut: type === 'exec' ? !!timedOut : undefined,
+        output, durationMs,
       }));
   }
 
@@ -164,7 +246,7 @@ export class Room {
       if (e.id > index) break;
       if (e.type === 'y') Y.applyUpdate(doc, unb64(e.u), 'replay');
     }
-    const out = {};
+    const out = Object.create(null);
     for (const p of doc.getMap('files').keys()) out[p] = doc.getText(`file:${p}`).toString();
     return out;
   }
@@ -173,33 +255,45 @@ export class Room {
   broadcastJson(obj, exceptSock) {
     const s = JSON.stringify(obj);
     for (const sock of this.conns.keys()) {
-      if (sock !== exceptSock) { try { sock.send(s); } catch { /* ignore */ } }
+      if (sock !== exceptSock) safeSend(sock, s);
     }
   }
 
   broadcastRaw(prefix, payload, exceptSock) {
-    const msg = new Uint8Array(payload.length + 1);
-    msg[0] = prefix;
-    msg.set(payload, 1);
+    const msg = packBinary(prefix, payload);
     for (const sock of this.conns.keys()) {
-      if (sock !== exceptSock) { try { sock.send(msg); } catch { /* ignore */ } }
+      if (sock !== exceptSock) safeSend(sock, msg);
     }
   }
 
   addConn(sock, meta) {
+    this.lastActivity = Date.now();
     this.conns.set(sock, meta);
     // awareness snapshot + room metadata; CRDT sync starts when the client
     // sends its state vector (proper sync handshake, see handleSyncVector)
     const states = [...this.awareness.getStates().keys()];
     if (states.length > 0) {
-      sock.send(new Uint8Array([1, ...encodeAwarenessUpdate(this.awareness, states)]));
+      safeSend(sock, packBinary(1, encodeAwarenessUpdate(this.awareness, states)));
     }
-    sock.send(JSON.stringify({
+    for (const bot of this.bots.values()) {
+      const bStates = [...bot.awareness.getStates().keys()];
+      if (bStates.length > 0) {
+        safeSend(sock, packBinary(1, encodeAwarenessUpdate(bot.awareness, bStates)));
+      }
+    }
+    for (const agent of this.agents.values()) {
+      const aStates = [...agent.awareness.getStates().keys()];
+      if (aStates.length > 0) {
+        safeSend(sock, packBinary(1, encodeAwarenessUpdate(agent.awareness, aStates)));
+      }
+    }
+    safeSend(sock, JSON.stringify({
       t: 'hello', room: this.name, epoch: this.epoch,
       // a brand-new room has nothing but the seed; a client that already
       // holds files for it is a page left over from a previous incarnation
       fresh: this.log.length <= 2,
       chat: this.chatHistory(80),
+      terminal: this.terminalHistory(60),
       checkpoints: this.checkpoints(),
       annotations: this.annotations(),
       approvals: this.pendingApprovals(),
@@ -213,22 +307,26 @@ export class Room {
   handleSyncVector(sock, vector) {
     const diff = Y.encodeStateAsUpdate(this.doc, vector);
     const ourVector = Y.encodeStateVector(this.doc);
-    const m1 = new Uint8Array(ourVector.length + 1);
-    m1[0] = 2;
-    m1.set(ourVector, 1);
-    sock.send(m1);
-    const m2 = new Uint8Array(diff.length + 1);
-    m2[0] = 3;
-    m2.set(diff, 1);
-    sock.send(m2);
+    safeSend(sock, packBinary(2, ourVector));
+    safeSend(sock, packBinary(3, diff));
   }
 
   removeConn(sock) {
+    this.lastActivity = Date.now();
     const meta = this.conns.get(sock);
     this.conns.delete(sock);
     if (meta && meta.clientId != null && this.awareness.meta.has(meta.clientId)) {
-      removeAwarenessStates(this.awareness, [meta.clientId], 'server');
-      this.broadcastRaw(1, encodeAwarenessUpdate(this.awareness, [meta.clientId]));
+      let ownedByOther = false;
+      for (const otherMeta of this.conns.values()) {
+        if (otherMeta.clientId === meta.clientId) {
+          ownedByOther = true;
+          break;
+        }
+      }
+      if (!ownedByOther) {
+        removeAwarenessStates(this.awareness, [meta.clientId], 'server');
+        this.broadcastRaw(1, encodeAwarenessUpdate(this.awareness, [meta.clientId]));
+      }
     }
     this.sendPresence();
   }
@@ -244,9 +342,9 @@ export class Room {
         file: state.file || null,
         ai: !!state.user.ai,
         agentId: state.user.agentId || null,
-        // the AI writes into the room doc, so its CRDT client id differs
+        // the legacy AI writes into the room doc, so its CRDT client id differs
         // from its awareness id — publish it so clients can attribute edits
-        docClientId: state.user.ai ? this.doc.clientID : undefined,
+        docClientId: state.user.ai === true && !state.user.agentId ? this.doc.clientID : undefined,
       });
     };
     for (const [clientId, state] of this.awareness.getStates()) addState(clientId, state);
@@ -272,11 +370,20 @@ export class Room {
   }
 
   // ---------- local bridge ----------
-  // The bridge is a small Node process the user runs on their own machine.
-  // It connects to this room and executes file/shell tools locally, so an
-  // agent can work on the user's real project directory.
+  _rejectBridgePending(reason) {
+    for (const [, pending] of this.bridgePending) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    this.bridgePending.clear();
+  }
+
   attachBridge(ws) {
-    if (this.bridge) { try { this.bridge.close(); } catch { /* ignore */ } }
+    this.lastActivity = Date.now();
+    if (this.bridge && this.bridge !== ws) {
+      this._rejectBridgePending('local bridge replaced');
+      try { this.bridge.close(); } catch { /* ignore */ }
+    }
     this.bridge = ws;
     this.broadcastJson({ t: 'bridge', connected: true });
     this.sendPresence();
@@ -285,11 +392,7 @@ export class Room {
   detachBridge(ws) {
     if (this.bridge === ws) {
       this.bridge = null;
-      for (const [, pending] of this.bridgePending) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error('local bridge disconnected'));
-      }
-      this.bridgePending.clear();
+      this._rejectBridgePending('local bridge disconnected');
       this.broadcastJson({ t: 'bridge', connected: false });
       this.sendPresence();
     }
@@ -297,30 +400,34 @@ export class Room {
 
   bridgeCall(tool, args, timeoutMs = 30_000) {
     if (!this.bridge) return Promise.reject(new Error('no local bridge connected'));
-    const id = Math.random().toString(36).slice(2);
+    const id = crypto.randomBytes(6).toString('hex');
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.bridgePending.delete(id);
         reject(new Error('local bridge timed out'));
       }, timeoutMs);
+      timer.unref?.();
       this.bridgePending.set(id, { resolve, reject, timer });
-      try {
-        this.bridge.send(JSON.stringify({ t: 'bridge-exec', id, tool, args }));
-      } catch (e) {
+      if (!safeSend(this.bridge, JSON.stringify({ t: 'bridge-exec', id, tool, args }))) {
         clearTimeout(timer);
         this.bridgePending.delete(id);
-        reject(e);
+        reject(new Error('failed to send to local bridge'));
       }
     });
   }
 
-  handleBridgeMessage(msg) {
+  handleBridgeMessage(ws, msg) {
     if (msg?.t !== 'bridge-result') return false;
+    if (this.bridge !== ws) return true;
     const pending = this.bridgePending.get(msg.id);
     if (!pending) return true;
     clearTimeout(pending.timer);
     this.bridgePending.delete(msg.id);
-    pending.resolve({ ok: msg.ok !== false, output: msg.output || '', error: msg.error || null });
+    pending.resolve({
+      ok: msg.ok !== false,
+      output: String(msg.output || '').slice(0, MAX_BRIDGE_OUTPUT),
+      error: msg.error ? String(msg.error).slice(0, 2000) : null,
+    });
     return true;
   }
 
@@ -331,8 +438,7 @@ export class Room {
     const s = JSON.stringify(obj);
     for (const [sock, meta] of this.conns) {
       if (meta.clientId === clientId) {
-        try { sock.send(s); } catch { /* ignore */ }
-        return true;
+        return safeSend(sock, s);
       }
     }
     return false;
@@ -356,12 +462,14 @@ export class Room {
   // ---------- approval gates ----------
   // Consequential agent actions pause here until a human approves them.
   requestApproval(agentId, name, color, action) {
-    const id = Math.random().toString(36).slice(2);
+    const id = crypto.randomBytes(6).toString('hex');
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.approvals.delete(id);
+        this.broadcastJson({ t: 'approval-resolved', id, ok: false });
         resolve(false);
       }, 180_000);
+      timer.unref?.();
       this.approvals.set(id, { resolve, timer, agentId, action, name, color });
       this.broadcastJson({ t: 'approval', id, agentId, name, color, action });
     });
@@ -383,24 +491,37 @@ export class Room {
     return true;
   }
 
+  cancelApprovalsFor(agentId) {
+    for (const [id, a] of [...this.approvals.entries()]) {
+      if (a.agentId === agentId) {
+        clearTimeout(a.timer);
+        this.approvals.delete(id);
+        a.resolve(false);
+        this.broadcastJson({ t: 'approval-resolved', id, ok: false });
+      }
+    }
+  }
+
   // ---------- agent annotations (Skydive-style callouts) ----------
-  annotate(agentId, name, color, path, line, text) {
-    const e = this.appendLog({ type: 'annotation', agentId, name, color, path, line, text });
+  annotate(agentId, name, color, filePath, line, text) {
+    const e = this.appendLog({ type: 'annotation', agentId, name, color, path: filePath, line, text });
     this.broadcastJson({
-      t: 'annotation', id: e.id, ts: e.ts, agentId, name, color, path, line, text,
+      t: 'annotation', id: e.id, ts: e.ts, agentId, name, color, path: filePath, line, text,
     });
     return e;
   }
 
   annotations(limit = 40) {
+    const n = Math.floor(Number(limit));
+    if (!Number.isFinite(n) || n <= 0) return [];
     return this.log
       .filter((e) => e.type === 'annotation')
-      .slice(-limit)
-      .map(({ id, ts, agentId, name, color, path, line, text }) => ({ id, ts, agentId, name, color, path, line, text }));
+      .slice(-n)
+      .map(({ id, ts, agentId, name, color, path: p, line, text }) => ({ id, ts, agentId, name, color, path: p, line, text }));
   }
 
   // ---------- agent helpers ----------
-  onAgentFinished(agent) {
+  onAgentFinished(_agent) {
     this.broadcastJson({ t: 'agents', agents: [...this.agents.values()].map((a) => ({
       id: a.id, name: a.name, color: a.color, state: a.state, task: a.task, error: a.error,
     })) });
@@ -408,15 +529,28 @@ export class Room {
 
   // Materialise the room's files on disk so shell tools can operate on them.
   workspaceDir() {
-    const dir = path.join(DATA_DIR, '..', 'workspaces', this.name);
+    const dir = path.resolve(BASE_DATA_DIR, 'workspaces', sanitize(this.name));
     fs.mkdirSync(dir, { recursive: true });
+    const realDir = fs.realpathSync(dir);
+    const rootPrefix = realDir.endsWith(path.sep) ? realDir : realDir + path.sep;
     for (const p of this.filePaths()) {
-      const full = path.join(dir, p);
-      if (!full.startsWith(dir)) continue;
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      try { fs.writeFileSync(full, this.fileText(p)); } catch { /* ignore */ }
+      if (!isValidPath(p)) continue;
+      const full = path.resolve(realDir, p);
+      if (!full.startsWith(rootPrefix)) continue;
+      if (hasSymlinkSegment(realDir, p)) continue;
+      try {
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        const realParent = fs.realpathSync(path.dirname(full));
+        if (realParent !== realDir && !realParent.startsWith(rootPrefix)) continue;
+        try {
+          if (fs.lstatSync(full).isSymbolicLink()) continue;
+        } catch (err) {
+          if (err?.code !== 'ENOENT') continue;
+        }
+        fs.writeFileSync(full, this.fileText(p));
+      } catch { /* ignore */ }
     }
-    return dir;
+    return realDir;
   }
 
   broadcastAwareness(awareness, clients) {
@@ -442,18 +576,62 @@ export class Room {
         this.broadcastRaw(1, encodeAwarenessUpdate(this.awareness, [this.awareness.clientID]));
         this.sendPresence();
       }, 12000);
+      this.aiTimer.unref?.();
     }
   }
 }
 
+function hasSymlinkSegment(realRoot, relPath) {
+  let cur = realRoot;
+  for (const seg of relPath.split('/')) {
+    cur = path.join(cur, seg);
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) return true;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return false;
+      return true;
+    }
+  }
+  return false;
+}
+
 const rooms = new Map();
+
+function evictIdleRooms() {
+  if (rooms.size < MAX_ROOMS) return;
+  const idle = [];
+  for (const [k, r] of rooms) {
+    if (r.conns.size === 0 && r.bots.size === 0 && r.agents.size === 0 && !r.bridge && r.approvals.size === 0) {
+      idle.push([k, r]);
+    }
+  }
+  idle.sort((a, b) => a[1].lastActivity - b[1].lastActivity);
+  for (const [k, r] of idle) {
+    if (rooms.size < MAX_ROOMS) break;
+    if (r.aiTimer) { clearTimeout(r.aiTimer); r.aiTimer = null; }
+    try { r.awareness.destroy(); } catch { /* ignore */ }
+    try { r.doc.destroy(); } catch { /* ignore */ }
+    rooms.delete(k);
+  }
+}
+
+export function roomCount() {
+  return rooms.size;
+}
+
 export function getRoom(name) {
   const safe = sanitize(name);
-  if (!rooms.has(safe)) rooms.set(safe, new Room(safe));
-  return rooms.get(safe);
+  if (!rooms.has(safe)) {
+    evictIdleRooms();
+    rooms.set(safe, new Room(safe));
+  }
+  const room = rooms.get(safe);
+  room.lastActivity = Date.now();
+  return room;
 }
 
 function sanitize(name) {
   const s = String(name || 'studio').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
-  return s || 'studio';
+  if (!s || RESERVED_WIN.test(s)) return 'studio';
+  return s;
 }

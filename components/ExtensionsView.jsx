@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import { THEMES } from '../lib/themes';
 import {
-  IconExtensions, IconSearch, IconStar, IconSparkle, IconTerminal, IconBraces, IconFiles,
+  IconSearch, IconStar, IconSparkle, IconTerminal, IconBraces, IconFiles,
 } from './Icons.jsx';
 
 // Extensions view: a working marketplace. Theme extensions switch the

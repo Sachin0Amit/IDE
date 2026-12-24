@@ -178,14 +178,16 @@ async fn type_line(bot: &mut Bot, file: &str, index: u32, text: &str) {
         bot_txn(bot, file, |text_ref, txn| {
             text_ref.insert(txn, pos, &piece);
         });
-        pos += 1;
+        pos += piece.len() as u32;
         if i % 3 == 0 {
             set_cursor(bot, file, pos);
         }
         let jitter = rand::Rng::gen_range(&mut rand::thread_rng(), 34.0..74.0);
         tokio::time::sleep(Duration::from_millis(jitter as u64)).await;
     }
-    set_cursor(bot, file, pos);
+    if bot.alive.load(Ordering::SeqCst) {
+        set_cursor(bot, file, pos);
+    }
 }
 
 async fn bot_loop(mut bot: Bot) {
@@ -203,7 +205,6 @@ async fn bot_loop(mut bot: Bot) {
         if let Some(file) = picked.as_ref() {
             {
                 let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                let text = bot.room.file_text(file);
                 bot.file = Some(file.clone());
 
                 // retire this bot's previous note (insert -> delete rhythm)
@@ -215,15 +216,21 @@ async fn bot_loop(mut bot: Bot) {
                         text.get_string(&txn)
                     };
                     if let Some(at) = current.find(last_text.as_str()) {
-                        let at_chars = current[..at].chars().count() as u32;
-                        set_cursor(&bot, &last_path, at_chars);
-                        let len = last_text.chars().count() as u32;
+                        set_cursor(&bot, &last_path, at as u32);
+                        let len = last_text.len() as u32;
                         let path_clone = last_path.clone();
                         bot_txn(&bot, &path_clone, |text_ref, txn| {
-                            text_ref.remove_range(txn, at_chars, len);
+                            text_ref.remove_range(txn, at as u32, len);
                         });
                     }
                 }
+
+                // Re-read after possibly deleting previous note in the same file.
+                sync_from_room(&bot);
+                if !bot.room.file_paths().contains(file) {
+                    continue;
+                }
+                let text = bot.room.file_text(file);
 
                 if bot.edits < 10 && ext != "json" {
                     let note_text = format!(
@@ -238,19 +245,24 @@ async fn bot_loop(mut bot: Bot) {
                             "\n"
                         };
                         let payload = format!("{}{}\n", prefix, note);
-                        let at = text.chars().count() as u32;
-                        set_cursor(&bot, file, at);
+                        let at = text.len() as u32;
+                        if bot.alive.load(Ordering::SeqCst) {
+                            set_cursor(&bot, file, at);
+                        }
                         let file_clone = file.clone();
                         type_line(&mut bot, &file_clone, at, &payload).await;
                         bot.last = Some((file.clone(), payload));
                         bot.edits += 1;
                     }
-                } else if !text.is_empty() {
+                } else if !text.is_empty() && bot.alive.load(Ordering::SeqCst) {
                     let len = text.chars().count();
-                    set_cursor(&bot, file, rand::Rng::gen_range(
-                        &mut rand::thread_rng(),
-                        0..len.max(1),
-                    ) as u32);
+                    let ci = rand::Rng::gen_range(&mut rand::thread_rng(), 0..len.max(1));
+                    let byte_idx = text
+                        .char_indices()
+                        .nth(ci)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0) as u32;
+                    set_cursor(&bot, file, byte_idx);
                 }
             }
         }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { FileChip, IconClose, IconSplit, IconPlay, IconGear, IconRocket, IconRefresh } from './Icons.jsx';
 import PeerAvatar from './PeerAvatar';
 
@@ -21,7 +21,6 @@ export default function TabBar({
 }) {
   const [dragIdx, setDragIdx] = useState(-1);
   const [dropIdx, setDropIdx] = useState(-1);
-  const pressTimer = useRef(null);
 
   const close = (p) => (e) => {
     e.preventDefault();
@@ -49,7 +48,7 @@ export default function TabBar({
                 setDropIdx(-1);
               }}
               onClick={() => onActivate(p)}
-              onAuxClick={close(p)}
+              onAuxClick={(e) => { if (e.button === 1) close(p)(e); }}
               onContextMenu={(e) => onTabCtx?.(e, p)}
               title={p}
             >

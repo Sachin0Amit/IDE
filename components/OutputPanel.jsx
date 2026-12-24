@@ -13,9 +13,9 @@ export default function OutputPanel({ execs, onRun, activeFile }) {
           <div className="exec-head">
             <span className={`tag ${e.ok ? 'ok' : 'fail'}`}>{e.ok ? 'OK' : e.timedOut ? 'TIMEOUT' : 'FAIL'}</span>
             <span>{e.path}</span>
-            <span>{new Date(e.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
-            <span>{e.durationMs}ms</span>
-            <span style={{ color: 'var(--muted-2)' }}>by {e.actor}</span>
+            <span>{Number.isFinite(e.ts) ? new Date(e.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'}</span>
+            {Number.isFinite(e.durationMs) ? <span>{e.durationMs}ms</span> : null}
+            <span style={{ color: 'var(--text-faint)' }}>by {e.actor}</span>
           </div>
           <div className="exec-out">{e.output || '(no output)'}</div>
         </div>
