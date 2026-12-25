@@ -18,6 +18,7 @@ import {
   cookieFromReq, SESSION_COOKIE,
 } from './auth.mjs';
 import { publicConfig, setProvider, setActive, testProvider, chatCompletion, PROVIDERS } from './ai-hub.mjs';
+import { composeContext } from './rag.mjs';
 import { spawnAgent, agentRoster, stopAgent, stopAllAgents } from './agents.mjs';
 
 const MAX_BODY_BYTES = 1_000_000;
@@ -315,6 +316,28 @@ export async function handleApi(req, res, url) {
     if (route === 'GET /api/ai/bridge') {
       const room = getRoom(url.searchParams.get('room'));
       return json(res, 200, { connected: !!room.bridge });
+    }
+    if (route === 'GET /api/ai/rag') {
+      // BM25 retrieval over the room workspace (RAG context) — same shape on
+      // both backends so retrieval quality is observable and parity-checkable
+      // without an LLM. Guests can call it (sign-in is identity, not a gate).
+      const room = getRoom(url.searchParams.get('room'));
+      const q = String(url.searchParams.get('q') || '').slice(0, 2000);
+      const activeFile = String(url.searchParams.get('activeFile') || '');
+      const tk = Number(url.searchParams.get('topK'));
+      const rag = composeContext(room.filesSnapshot(), q, {
+        activeFile,
+        topK: Number.isInteger(tk) && tk >= 1 ? tk : undefined,
+      });
+      return json(res, 200, {
+        ok: true,
+        room: room.name,
+        query: q,
+        small: rag.small,
+        stats: rag.stats,
+        chunks: rag.chunks,
+        contextPreview: rag.context,
+      });
     }
 
     if (route === 'POST /api/demo') {

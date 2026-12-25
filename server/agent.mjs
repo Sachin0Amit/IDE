@@ -4,6 +4,7 @@
 // back in the shared chat.
 import { runCode, languageFor } from './runner.mjs';
 import { isValidPath } from './rooms.mjs';
+import { composeContext } from './rag.mjs';
 
 let zaiPromise = null;
 function getZai() {
@@ -18,7 +19,6 @@ function getZai() {
 const MAX_ITERATIONS = 3;
 const MAX_ACTIONS = 8;
 const MAX_FILE_CHARS = 3500;
-const MAX_TOTAL_CHARS = 14000;
 
 export async function agentTurn(room, message, { mode = 'agent' } = {}) {
   const files = room.filePaths();
@@ -33,7 +33,12 @@ export async function agentTurn(room, message, { mode = 'agent' } = {}) {
     .map((m) => `${m.role === 'ai' ? 'AI' : m.author}: ${m.text}`)
     .join('\n');
 
-  const userPrompt = buildUserPrompt(message, room, history);
+  // RAG context (mirrored in the Rust backend): the active file in full
+  // + the workspace file index + the BM25-ranked chunks most relevant to
+  // this request — instead of blindly truncating every file in path order.
+  const rag = composeContext(room.filesSnapshot(), `${message} ${active || ''}`, { activeFile: active });
+  if (!rag.small) status(room, `retrieved ${rag.stats.retrieved}/${rag.stats.indexed} chunks from ${rag.stats.files} files (${rag.stats.ms}ms)`);
+  const userPrompt = buildUserPrompt(message, history, rag);
   const system = mode === 'ask' ? ASK_PROMPT : SYSTEM_PROMPT;
   const conversation = [{ role: 'system', content: system }, { role: 'user', content: userPrompt }];
 
@@ -85,7 +90,7 @@ function broadcastAction(room, tool, p, extra = {}) {
 
 const SYSTEM_PROMPT = `You are an AI coding agent embedded as a live peer in a real-time collaborative code editor (CloudStudio). Humans see your cursor moving and your edits appearing character by character as you work.
 
-You share a small workspace. You can read every file (provided below), rewrite files, apply exact string edits, and run code in a sandboxed runner (10s timeout, no network).
+You share a small workspace. You can read every file (the file index and the most relevant excerpts are provided below — use read_file for anything else), rewrite files, apply exact string edits, and run code in a sandboxed runner (10s timeout, no network).
 
 Reply with ONLY a JSON object — no markdown, no code fences, no commentary outside the JSON:
 {"say": "<one short sentence telling the human what you are doing>", "actions": [{"tool": "write_file", "path": "app.js", "content": "<full new content>"}]}
@@ -102,26 +107,16 @@ Rules:
 - If the user asks a question or wants an explanation, use {"say": "<answer>", "actions": []}.
 - If a tool result shows an error, fix the code and try again.`;
 
-const ASK_PROMPT = `You are an AI assistant in "Ask" mode inside a collaborative code editor (CloudStudio). You can see the whole workspace below, but you MUST NOT modify or run anything.
+const ASK_PROMPT = `You are an AI assistant in "Ask" mode inside a collaborative code editor (CloudStudio). You can see the workspace file index and the most relevant excerpts below, but you MUST NOT modify or run anything.
 
 Answer the user's question about the codebase clearly and concretely, referencing file names and line-level details when useful.
 
 Reply with ONLY a JSON object — no markdown, no code fences:
 {"say": "<your full answer>", "actions": []}`;
 
-function buildUserPrompt(message, room, history) {
-  const files = room.filePaths();
-  let budget = MAX_TOTAL_CHARS;
-  const parts = [];
-  for (const p of files) {
-    if (budget <= 0) break;
-    let content = room.fileText(p);
-    if (content.length > MAX_FILE_CHARS) content = content.slice(0, MAX_FILE_CHARS) + '\n... (truncated)';
-    budget -= content.length;
-    parts.push(`--- ${p} ---\n${content}`);
-  }
+function buildUserPrompt(message, history, rag) {
   return [
-    `Workspace files:\n${parts.join('\n\n')}`,
+    rag.context,
     history ? `Recent chat:\n${history}` : '',
     `The human says: ${message}`,
   ].filter(Boolean).join('\n\n');

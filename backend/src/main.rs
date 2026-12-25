@@ -13,6 +13,7 @@
 //   terminal.rs virtual shell         demo.rs    simulated peers
 //   auth.rs     accounts + sessions   aw.rs      awareness glue
 //   state.rs    global state          util.rs    helpers
+//   rag.rs      BM25 retrieval-augmented context for the AI paths
 
 mod agents;
 mod ai;
@@ -22,6 +23,7 @@ mod aw;
 mod demo;
 mod hub;
 mod room;
+mod rag;
 mod runner;
 mod state;
 mod terminal;

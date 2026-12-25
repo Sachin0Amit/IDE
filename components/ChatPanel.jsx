@@ -92,7 +92,9 @@ export default function ChatPanel({
         {chat.length === 0 ? (
           <div className="msg sys"><div className="bubble">
             Pick a provider and model above, then delegate a task. Agents join the room with their own
-            cursors, edit files live and run the result. Try <b>“add a sieve.py and run it”</b>.
+            cursors, edit files live and run the result. The AI reads your workspace through retrieval:
+            it gets the active file in full plus the most relevant chunks of every other file.
+            Try <b>“add a sieve.py and run it”</b>.
           </div></div>
         ) : null}
         {chat.map((m) => (
@@ -122,8 +124,8 @@ export default function ChatPanel({
       <div className="chat-input">
         <div className="input-col">
           {activeFile ? (
-            <div className="ctx-chip" title="Active file sent as agent context">
-              context: <FileChip path={activeFile} size={13} /> {activeFile}
+            <div className="ctx-chip" title="The active file is sent in full; the rest of the workspace is retrieved by BM25 relevance and attached as context">
+              context: <FileChip path={activeFile} size={13} /> {activeFile} + RAG over workspace
             </div>
           ) : null}
           <textarea

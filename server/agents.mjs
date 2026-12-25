@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { chatWithFallback } from './ai-hub.mjs';
 import { runCode, languageFor } from './runner.mjs';
 import { isValidPath } from './rooms.mjs';
+import { composeContext } from './rag.mjs';
 
 export const AGENT_COLORS = ['#d99a4e', '#7c9cff', '#4fb286', '#c678dd', '#e06c75', '#56b6c2'];
 const AGENT_NAMES = ['Orion', 'Vega', 'Lyra', 'Atlas', 'Nova', 'Juno', 'Remy', 'Iris'];
@@ -20,7 +21,6 @@ const AGENT_NAMES = ['Orion', 'Vega', 'Lyra', 'Atlas', 'Nova', 'Juno', 'Remy', '
 const MAX_ITERATIONS = 4;
 const MAX_ACTIONS = 8;
 const MAX_FILE_CHARS = 3500;
-const MAX_TOTAL_CHARS = 14000;
 const MAX_FINISHED_AGENTS = 20;
 const MAX_SHELL_OUTPUT = 1024 * 512;
 const IS_WIN = process.platform === 'win32';
@@ -226,19 +226,16 @@ export class AgentPeer {
   }
 
   buildPrompt(history) {
+    // RAG context (mirrored in the Rust backend): the active file in full
+    // + the workspace file index + the BM25-ranked chunks most relevant to
+    // this task — instead of blindly truncating every file in path order.
     const files = this.room.filePaths();
-    let budget = MAX_TOTAL_CHARS;
-    const parts = [];
-    for (const p of files) {
-      if (budget <= 0) break;
-      let content = this.room.fileText(p);
-      if (content.length > MAX_FILE_CHARS) content = content.slice(0, MAX_FILE_CHARS) + '\n... (truncated)';
-      budget -= content.length;
-      parts.push(`--- ${p} ---\n${content}`);
-    }
+    const active = files.includes(this.room.lastActiveFile) ? this.room.lastActiveFile : (files[0] || null);
+    const rag = composeContext(this.room.filesSnapshot(), `${this.task} ${active || ''}`, { activeFile: active });
+    if (!rag.small) this.status(`retrieved ${rag.stats.retrieved}/${rag.stats.indexed} chunks from ${rag.stats.files} files (${rag.stats.ms}ms)`);
     return [
       `You are "${this.name}", an autonomous coding agent working inside a shared IDE workspace.`,
-      `Workspace files:\n${parts.join('\n\n') || '(empty workspace)'}`,
+      rag.context,
       history ? `Recent room chat:\n${history}` : '',
       `Your task: ${this.task}`,
       'Reply with ONLY a JSON object — no markdown, no code fences.',
@@ -610,7 +607,7 @@ export function stopAllAgents(room) {
 
 const SYSTEM_PROMPT = `You are an autonomous coding agent working inside a real-time collaborative IDE. Humans can see your cursor and watch your edits appear live, so work in small, deliberate steps.
 
-You share a small workspace. You can read every file (provided below), rewrite files, apply exact string edits, list files, delete files, run JavaScript/Python/C/C++/Perl/Rust in a sandbox, and run shell commands.
+You share a small workspace. You can read every file (the file index and the most relevant excerpts are provided below — use read_file for anything else), rewrite files, apply exact string edits, list files, delete files, run JavaScript/Python/C/C++/Perl/Rust in a sandbox, and run shell commands.
 
 Reply with ONLY a JSON object — no markdown, no code fences, no commentary outside the JSON:
 {"say": "<one short sentence telling the human what you are doing>", "actions": [{"tool": "write_file", "path": "app.js", "content": "<full new content>"}]}
@@ -641,7 +638,7 @@ Rules:
 - If the user asks a question, use {"say": "<answer>", "actions": []}.
 - If a tool result shows an error, fix it and try again.`;
 
-const ASK_PROMPT = `You are an AI assistant in "Ask" mode inside a collaborative code editor. You can see the whole workspace below, but you MUST NOT modify or run anything.
+const ASK_PROMPT = `You are an AI assistant in "Ask" mode inside a collaborative code editor. You can see the workspace file index and the most relevant excerpts below, but you MUST NOT modify or run anything.
 
 Answer clearly and concretely, referencing file names and line-level details when useful.
 

@@ -26,11 +26,10 @@ const AGENT_NAMES: [&str; 8] = ["Orion", "Vega", "Lyra", "Atlas", "Nova", "Juno"
 const MAX_ITERATIONS: usize = 4;
 const MAX_ACTIONS: usize = 8;
 const MAX_FILE_CHARS: usize = 3500;
-const MAX_TOTAL_CHARS: usize = 14000;
 
 const SYSTEM_PROMPT: &str = r#"You are an autonomous coding agent working inside a real-time collaborative IDE. Humans can see your cursor and watch your edits appear live, so work in small, deliberate steps.
 
-You share a small workspace. You can read every file (provided below), rewrite files, apply exact string edits, list files, delete files, run JavaScript/Python in a sandbox, and run shell commands.
+You share a small workspace. You can read every file (the file index and the most relevant excerpts are provided below — use read_file for anything else), rewrite files, apply exact string edits, list files, delete files, run JavaScript/Python in a sandbox, and run shell commands.
 
 Reply with ONLY a JSON object — no markdown, no code fences, no commentary outside the JSON:
 {"say": "<one short sentence telling the human what you are doing>", "actions": [{"tool": "write_file", "path": "app.js", "content": "<full new content>"}]}
@@ -61,7 +60,7 @@ Rules:
 - If the user asks a question, use {"say": "<answer>", "actions": []}.
 - If a tool result shows an error, fix it and try again."#;
 
-const ASK_PROMPT: &str = r#"You are an AI assistant in "Ask" mode inside a collaborative code editor. You can see the whole workspace below, but you MUST NOT modify or run anything.
+const ASK_PROMPT: &str = r#"You are an AI assistant in "Ask" mode inside a collaborative code editor. You can see the workspace file index and the most relevant excerpts below, but you MUST NOT modify or run anything.
 
 Answer clearly and concretely, referencing file names and line-level details when useful.
 
@@ -469,31 +468,35 @@ impl AgentCtx {
     }
 
     fn build_prompt(&self, history: &str) -> String {
+        // RAG context: the active file in full + the workspace file index
+        // + the BM25-ranked chunks most relevant to the task (see rag.rs).
         let files = self.room.file_paths();
-        let mut budget = MAX_TOTAL_CHARS as i64;
-        let mut parts: Vec<String> = Vec::new();
-        for p in files {
-            if budget <= 0 {
-                break;
+        let active = {
+            let last = self.room.last_active_file.lock().unwrap().clone();
+            match last.filter(|f| files.contains(f)) {
+                Some(f) => f,
+                None => files.first().cloned().unwrap_or_default(),
             }
-            let mut content = self.room.file_text(&p);
-            if content.chars().count() > MAX_FILE_CHARS {
-                content = truncate_chars(&content, MAX_FILE_CHARS) + "\n... (truncated)";
-            }
-            budget -= content.chars().count() as i64;
-            parts.push(format!("--- {} ---\n{}", p, content));
-        }
-        let files_block = if parts.is_empty() {
-            "(empty workspace)".to_string()
-        } else {
-            parts.join("\n\n")
         };
+        let query = format!("{} {}", self.a.task, active);
+        let rag = crate::rag::compose_context(
+            &self.room.files_snapshot(),
+            &query,
+            if active.is_empty() { None } else { Some(active.as_str()) },
+            None,
+        );
+        if !rag.small {
+            self.status(&format!(
+                "retrieved {}/{} chunks from {} files ({}ms)",
+                rag.stats.retrieved, rag.stats.indexed, rag.stats.files, rag.stats.ms
+            ));
+        }
         let mut sections = vec![
             format!(
                 "You are \"{}\", an autonomous coding agent working inside a shared IDE workspace.",
                 self.a.name
             ),
-            format!("Workspace files:\n{}", files_block),
+            rag.context,
         ];
         if !history.is_empty() {
             sections.push(format!("Recent room chat:\n{}", history));
@@ -1153,7 +1156,7 @@ fn cmd_of(a: &Value) -> String {
 
 const LEGACY_SYSTEM_PROMPT: &str = r#"You are an AI coding agent embedded as a live peer in a real-time collaborative code editor (CloudStudio). Humans see your cursor moving and your edits appearing character by character as you work.
 
-You share a small workspace. You can read every file (provided below), rewrite files, apply exact string edits, and run code in a sandboxed runner (10s timeout, no network).
+You share a small workspace. You can read every file (the file index and the most relevant excerpts are provided below — use read_file for anything else), rewrite files, apply exact string edits, and run code in a sandboxed runner (10s timeout, no network).
 
 Reply with ONLY a JSON object — no markdown, no code fences, no commentary outside the JSON:
 {"say": "<one short sentence telling the human what you are doing>", "actions": [{"tool": "write_file", "path": "app.js", "content": "<full new content>"}]}
@@ -1170,7 +1173,7 @@ Rules:
 - If the user asks a question or wants an explanation, use {"say": "<answer>", "actions": []}.
 - If a tool result shows an error, fix the code and try again."#;
 
-const LEGACY_ASK_PROMPT: &str = r#"You are an AI assistant in "Ask" mode inside a collaborative code editor (CloudStudio). You can see the whole workspace below, but you MUST NOT modify or run anything.
+const LEGACY_ASK_PROMPT: &str = r#"You are an AI assistant in "Ask" mode inside a collaborative code editor (CloudStudio). You can see the workspace file index and the most relevant excerpts below, but you MUST NOT modify or run anything.
 
 Answer the user's question about the codebase clearly and concretely, referencing file names and line-level details when useful.
 
@@ -1207,9 +1210,31 @@ pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String
         .join("\n");
 
     let system = if mode == "ask" { LEGACY_ASK_PROMPT } else { LEGACY_SYSTEM_PROMPT };
+    // RAG context (parity with the Node legacy path): the active file in
+    // full + the file index + BM25-ranked chunks for this request.
+    let rag = crate::rag::compose_context(
+        &room.files_snapshot(),
+        &format!("{} {}", message, active),
+        if active.is_empty() { None } else { Some(active.as_str()) },
+        None,
+    );
+    if !rag.small {
+        room.broadcast_json(
+            &json!({ "t": "agent-status", "text": format!(
+                "retrieved {}/{} chunks from {} files ({}ms)",
+                rag.stats.retrieved, rag.stats.indexed, rag.stats.files, rag.stats.ms
+            ) }),
+            None,
+        );
+    }
+    let mut user_prompt = rag.context;
+    if !history.is_empty() {
+        user_prompt = format!("{}\n\nRecent chat:\n{}", user_prompt, history);
+    }
+    user_prompt = format!("{}\n\nThe human says: {}", user_prompt, message);
     let mut conversation: Vec<Value> = vec![
         json!({ "role": "system", "content": system }),
-        json!({ "role": "user", "content": legacy_build_prompt(&room, &message, &history) }),
+        json!({ "role": "user", "content": user_prompt }),
     ];
 
     for iter in 0..3 {
@@ -1275,28 +1300,6 @@ pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String
     legacy_action(&room, "turn-end", &active, json!({}));
     room.broadcast_json(&json!({ "t": "agent-done" }), None);
     Ok(())
-}
-
-fn legacy_build_prompt(room: &Arc<Room>, message: &str, history: &str) -> String {
-    let mut budget = MAX_TOTAL_CHARS as i64;
-    let mut parts = Vec::new();
-    for p in room.file_paths() {
-        if budget <= 0 {
-            break;
-        }
-        let mut content = room.file_text(&p);
-        if content.chars().count() > MAX_FILE_CHARS {
-            content = truncate_chars(&content, MAX_FILE_CHARS) + "\n... (truncated)";
-        }
-        budget -= content.chars().count() as i64;
-        parts.push(format!("--- {} ---\n{}", p, content));
-    }
-    let mut sections = vec![format!("Workspace files:\n{}", parts.join("\n\n"))];
-    if !history.is_empty() {
-        sections.push(format!("Recent chat:\n{}", history));
-    }
-    sections.push(format!("The human says: {}", message));
-    sections.join("\n\n")
 }
 
 fn legacy_say(room: &Arc<Room>, text: &str) {

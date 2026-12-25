@@ -55,6 +55,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/api/ai/policy", post(ai_policy))
         .route("/api/ai/approval", post(ai_approval))
         .route("/api/ai/bridge", get(ai_bridge))
+        .route("/api/ai/rag", get(ai_rag_get))
         .route("/api/demo", get(demo_get).post(demo_post))
 }
 
@@ -755,6 +756,62 @@ async fn ai_bridge(
         q.get("room").map(|v| v.as_str()).unwrap_or("studio")
     );
     Json(json!({ "connected": room.bridge_connected() })).into_response()
+}
+
+// GET /api/ai/rag — BM25 retrieval over the room workspace (RAG context).
+// Returns the ranked chunks plus the exact context the AI prompt would
+// carry, so retrieval quality is observable — and parity-checkable against
+// the Node backend — without an LLM. Guests can call it (sign-in is an
+// identity, not a gate).
+async fn ai_rag_get(
+    State(app): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let room = room_or!(
+        app,
+        q.get("room").map(|v| v.as_str()).unwrap_or("studio")
+    );
+    let query = q.get("q").cloned().unwrap_or_default();
+    let active = q.get("activeFile").cloned().unwrap_or_default();
+    let top_k = q
+        .get("topK")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|k| *k >= 1);
+    let rag = crate::rag::compose_context(
+        &room.files_snapshot(),
+        &query,
+        if active.is_empty() { None } else { Some(active.as_str()) },
+        top_k,
+    );
+    let chunks: Vec<Value> = rag
+        .chunks
+        .iter()
+        .map(|h| {
+            json!({
+                "path": h.path,
+                "startLine": h.start_line,
+                "endLine": h.end_line,
+                "score": h.score,
+                "chars": h.chars,
+                "text": h.text,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "room": room.name,
+        "query": query,
+        "small": rag.small,
+        "stats": {
+            "files": rag.stats.files,
+            "indexed": rag.stats.indexed,
+            "retrieved": rag.stats.retrieved,
+            "ms": rag.stats.ms,
+        },
+        "chunks": chunks,
+        "contextPreview": rag.context,
+    }))
+    .into_response()
 }
 
 // ---------- demo bots ----------

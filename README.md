@@ -30,6 +30,19 @@ The agent panel is a **model router**, not a single hardcoded assistant:
 - **Real tools**: `write_file`, `edit_file`, `read_file`, `list_files`, `delete_file`, `run_file` (sandboxed JS/Python), `run_command` (shell in the room's workspace) and `local_exec` (your machine, through the bridge).
 - **Ask mode** routes the same workspace to any configured model without letting it edit.
 
+### Retrieval-augmented context (RAG)
+
+The AI does not see your workspace as an undifferentiated wall of text. Every request — agent task, Ask question or the legacy AI peer, on both the Node and Rust backends — composes its context by **BM25 retrieval over the chunked workspace**:
+
+1. every file is split into 48-line windows (8-line overlap, 2400-char cap per chunk);
+2. chunks are indexed over path + content tokens (Okapi BM25, k1 = 1.2, b = 0.75);
+3. the request is scored against every chunk, with a ×3 boost for chunks whose file is named in the request;
+4. the prompt carries the **workspace file index**, the **active file in full**, and the **top-8 most relevant chunks** within a 9000-char budget.
+
+Small workspaces (≤ 6000 chars total) keep the everything-included format — retrieval adds nothing there, recall is already 1.0. On big workspaces this replaces the old behaviour (blindly truncating every file at 3500 chars in path order) with relevance-ranked excerpts, so the model sees *more of what matters* and *less of what does not*. While an agent works, the status line shows the live retrieval stats (`retrieved 6/23 chunks from 7 files (2ms)`).
+
+`GET /api/ai/rag?room=<room>&q=<query>&activeFile=<path>&topK=<n>` exposes the same retrieval — ranked chunks (`path`, `startLine`, `endLine`, `score`, `text`) plus the exact `contextPreview` the prompt would carry — so retrieval quality is observable, and parity-checkable, without an LLM. The `scripts/ai-rag.mjs` suite drives it end-to-end on both backends (seeding rooms through the live CRDT path as a guest).
+
 ### The agent drives the IDE itself
 
 Agents are not limited to editing files. They can operate the workbench the way you would:
@@ -124,6 +137,7 @@ cloudstudio/
 │       ├── agents.rs      #   multi-agent engine + tools + legacy AI peer
 │       ├── runner.rs      #   sandboxed execution (js/py/c/cpp/perl/rust) + checks
 │       ├── ai.rs          #   provider hub (OpenAI/Anthropic/Gemini/…/Z.AI + fallback)
+│       ├── rag.rs         #   BM25 retrieval-augmented context for the AI paths
 │       ├── api.rs         #   REST endpoints (run, check, checkpoint, replay…)
 │       ├── auth.rs        #   accounts + HMAC-signed session cookies
 │       ├── terminal.rs    #   virtual terminal commands (incl. git status/log)
@@ -133,7 +147,8 @@ cloudstudio/
 ├── scripts/
 │   ├── start.mjs          # picks the Rust binary, falls back to Node
 │   ├── export-build.mjs   # static-export build for the Rust server
-│   └── protocol-smoke.mjs # end-to-end protocol test against a running server
+│   ├── protocol-smoke.mjs # end-to-end protocol test against a running server
+│   └── ai-rag.mjs         # retrieval (RAG) suite: BM25 context + endpoint parity
 ├── app/                   # Next.js App Router (page, layout, globals.css)
 ├── components/            # the workbench: TitleBar, ActivityBar, ExplorerView,
 │                          # ScmView, RunView, ExtensionsView, TabBar, Editor,
@@ -219,7 +234,7 @@ Outputs:
 
 > **Note:** On desktop, configure AI providers in **Settings → AI Providers** (or via environment variables). The sandboxed Z.AI Node helper is only used when running from the repo checkout with Node installed.
 
-Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end. It also checks the guest path: unauthenticated sockets and cookie-less POSTs to run/terminal must hold full write access (sign-in is identity, not a gate). The script registers its own throw-away account for the signed-in paths, then passes the cookie on the API calls and the WebSocket upgrade exactly like a signed-in browser. The runner stress test `node scripts/stress-languages.mjs` signs in the same way.
+Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end. It also checks the guest path: unauthenticated sockets and cookie-less POSTs to run/terminal must hold full write access (sign-in is identity, not a gate). The script registers its own throw-away account for the signed-in paths, then passes the cookie on the API calls and the WebSocket upgrade exactly like a signed-in browser. The runner stress test `node scripts/stress-languages.mjs` signs in the same way. The RAG suite `node scripts/ai-rag.mjs` seeds rooms through the live CRDT path as a guest and verifies retrieval quality on both backends, printing a digest the orchestrator diffs for Node-vs-Rust parity.
 
 ### AI
 
