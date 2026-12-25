@@ -37,7 +37,10 @@ export async function agentTurn(room, message, { mode = 'agent' } = {}) {
   // + the workspace file index + the BM25-ranked chunks most relevant to
   // this request — instead of blindly truncating every file in path order.
   const rag = composeContext(room.filesSnapshot(), `${message} ${active || ''}`, { activeFile: active });
-  if (!rag.small) status(room, `retrieved ${rag.stats.retrieved}/${rag.stats.indexed} chunks from ${rag.stats.files} files (${rag.stats.ms}ms)`);
+  if (!rag.small) {
+    const s = rag.stats;
+    status(room, `retrieved ${s.retrieved}/${s.indexed} chunks from ${s.files} files (${s.ms}ms, coverage ${(s.coverage * 100).toFixed(0)}%, confidence ${(s.confidence * 100).toFixed(0)}%)`);
+  }
   const userPrompt = buildUserPrompt(message, history, rag);
   const system = mode === 'ask' ? ASK_PROMPT : SYSTEM_PROMPT;
   const conversation = [{ role: 'system', content: system }, { role: 'user', content: userPrompt }];

@@ -232,7 +232,10 @@ export class AgentPeer {
     const files = this.room.filePaths();
     const active = files.includes(this.room.lastActiveFile) ? this.room.lastActiveFile : (files[0] || null);
     const rag = composeContext(this.room.filesSnapshot(), `${this.task} ${active || ''}`, { activeFile: active });
-    if (!rag.small) this.status(`retrieved ${rag.stats.retrieved}/${rag.stats.indexed} chunks from ${rag.stats.files} files (${rag.stats.ms}ms)`);
+    if (!rag.small) {
+      const s = rag.stats;
+      this.status(`retrieved ${s.retrieved}/${s.indexed} chunks from ${s.files} files (${s.ms}ms, coverage ${(s.coverage * 100).toFixed(0)}%, confidence ${(s.confidence * 100).toFixed(0)}%)`);
+    }
     return [
       `You are "${this.name}", an autonomous coding agent working inside a shared IDE workspace.`,
       rag.context,

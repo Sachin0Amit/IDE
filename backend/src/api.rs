@@ -777,11 +777,17 @@ async fn ai_rag_get(
         .get("topK")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|k| *k >= 1);
+    let pipeline = q
+        .get("pipeline")
+        .map(|v| v.as_str())
+        .unwrap_or("hyper")
+        .to_string();
     let rag = crate::rag::compose_context(
         &room.files_snapshot(),
         &query,
         if active.is_empty() { None } else { Some(active.as_str()) },
         top_k,
+        &pipeline,
     );
     let chunks: Vec<Value> = rag
         .chunks
@@ -793,6 +799,7 @@ async fn ai_rag_get(
                 "endLine": h.end_line,
                 "score": h.score,
                 "chars": h.chars,
+                "compressed": h.compressed,
                 "text": h.text,
             })
         })
@@ -807,6 +814,15 @@ async fn ai_rag_get(
             "indexed": rag.stats.indexed,
             "retrieved": rag.stats.retrieved,
             "ms": rag.stats.ms,
+            "pipeline": rag.stats.pipeline,
+            "coverage": rag.stats.coverage,
+            "confidence": rag.stats.confidence,
+            "expandedTerms": rag.stats.expanded_terms,
+            "stages": rag.stats.stages.iter().map(|s| json!({
+                "name": s.name,
+                "ms": s.ms,
+                "detail": s.detail,
+            })).collect::<Vec<_>>(),
         },
         "chunks": chunks,
         "contextPreview": rag.context,

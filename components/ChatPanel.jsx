@@ -124,8 +124,8 @@ export default function ChatPanel({
       <div className="chat-input">
         <div className="input-col">
           {activeFile ? (
-            <div className="ctx-chip" title="The active file is sent in full; the rest of the workspace is retrieved by BM25 relevance and attached as context">
-              context: <FileChip path={activeFile} size={13} /> {activeFile} + RAG over workspace
+            <div className="ctx-chip" title="HyperRAG: the active file is sent in full; the rest of the workspace goes through hybrid BM25 + dense n-gram retrieval, symbol-graph expansion, diversity re-ranking and line-level compression">
+              context: <FileChip path={activeFile} size={13} /> {activeFile} + HyperRAG over workspace
             </div>
           ) : null}
           <textarea

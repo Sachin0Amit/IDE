@@ -30,18 +30,34 @@ The agent panel is a **model router**, not a single hardcoded assistant:
 - **Real tools**: `write_file`, `edit_file`, `read_file`, `list_files`, `delete_file`, `run_file` (sandboxed JS/Python), `run_command` (shell in the room's workspace) and `local_exec` (your machine, through the bridge).
 - **Ask mode** routes the same workspace to any configured model without letting it edit.
 
-### Retrieval-augmented context (RAG)
+### HyperRAG — nine-stage retrieval
 
-The AI does not see your workspace as an undifferentiated wall of text. Every request — agent task, Ask question or the legacy AI peer, on both the Node and Rust backends — composes its context by **BM25 retrieval over the chunked workspace**:
+The AI does not see your workspace as an undifferentiated wall of text. Every request — agent task, Ask question or the legacy AI peer, on both the Node and Rust backends — runs a **nine-stage retrieval pipeline**. Every stage is deterministic and offline: no embedding API, no model download, no key. A guest with no AI provider configured gets the full pipeline, because sign-in and API keys are optional identity, never feature gates.
 
-1. every file is split into 48-line windows (8-line overlap, 2400-char cap per chunk);
-2. chunks are indexed over path + content tokens (Okapi BM25, k1 = 1.2, b = 0.75);
-3. the request is scored against every chunk, with a ×3 boost for chunks whose file is named in the request;
-4. the prompt carries the **workspace file index**, the **active file in full**, and the **top-8 most relevant chunks** within a 9000-char budget.
+| Stage | What it does | Why |
+| --- | --- | --- |
+| 0 · chunk | 48-line windows (8-line overlap, 2400-char cap) + per-file summary nodes | code-aware granularity without a parser |
+| 1 · query | stem → split identifiers → expand with a software thesaurus **and** terms mined from the workspace itself | "purge stale entries" must reach `_evict` even though the word never appears in the file |
+| 2 · lexical | Okapi BM25 over path + content (k1 = 1.2, b = 0.75, ×3 path boost) | exact identifiers, error strings, API names |
+| 3 · dense | hashed character 3/4/5-gram vectors, IDF-weighted, stop-n-grams dropped, cosine | morphology and paraphrase with zero model download |
+| 4 · fusion | Reciprocal Rank Fusion picks the candidate union, a weighted lexical/dense sum scores it | rank fusion is scale-free; the weighted sum keeps a strong lexical hit above a chunk that is merely present in both lists |
+| 5 · graph | symbol graph (definitions ↔ references) built from the workspace; one-hop expansion | asking about a *call site* pulls the *definition* behind it, even with no shared token |
+| 6 · diversity | Maximal Marginal Relevance (λ = 0.82) | stops the prompt being eight copies of one chunk |
+| 7 · compression | line-level relevance scoring keeps only lines carrying query evidence, plus one line of context | more information per prompt character |
+| 8 · verification | coverage + confidence grading, relative score floor | filler never reaches the prompt |
 
-Small workspaces (≤ 6000 chars total) keep the everything-included format — retrieval adds nothing there, recall is already 1.0. On big workspaces this replaces the old behaviour (blindly truncating every file at 3500 chars in path order) with relevance-ranked excerpts, so the model sees *more of what matters* and *less of what does not*. While an agent works, the status line shows the live retrieval stats (`retrieved 6/23 chunks from 7 files (2ms)`).
+The prompt carries the **workspace file index**, the **active file in full**, and the ranked, compressed chunks within a 9000-char budget. Small workspaces (≤ 6000 chars total) keep the everything-included format — retrieval adds nothing there, recall is already 1.0. While an agent works, the status line reports the live pipeline stats, including coverage and confidence (`retrieved 5/23 chunks from 7 files (2ms, coverage 83%, confidence 100%)`).
 
-`GET /api/ai/rag?room=<room>&q=<query>&activeFile=<path>&topK=<n>` exposes the same retrieval — ranked chunks (`path`, `startLine`, `endLine`, `score`, `text`) plus the exact `contextPreview` the prompt would carry — so retrieval quality is observable, and parity-checkable, without an LLM. The `scripts/ai-rag.mjs` suite drives it end-to-end on both backends (seeding rooms through the live CRDT path as a guest).
+`GET /api/ai/rag?room=<room>&q=<query>&activeFile=<path>&topK=<n>&pipeline=hyper|bm25` exposes the same retrieval — ranked chunks (`path`, `startLine`, `endLine`, `score`, `compressed`, `text`), the exact `contextPreview` the prompt would carry, the per-stage trace and the expanded query terms. `pipeline=bm25` selects the legacy single-channel retrieval, so the two can be A/B measured on the same room. Retrieval quality is therefore observable — and parity-checkable — without an LLM.
+
+Measured on the labelled workspace in `scripts/hyper-rag.mjs` (10 adversarial queries: symbol-graph hops, morphology, thesaurus synonyms, paraphrase, near-duplicates, long-file compression):
+
+| pipeline | recall@8 | MRR | relevant-char density |
+| --- | --- | --- | --- |
+| BM25 baseline | 0.900 | 0.800 | 0.165 |
+| HyperRAG | **1.000** | **1.000** | **0.405** |
+
+Every query BM25 misses is answered at rank 1 by the full pipeline, and the context it builds is 2.5× denser in relevant characters. `scripts/hyper-rag.mjs` drives the whole thing end-to-end on both backends (seeding rooms through the live CRDT path as a guest) and prints `HYPERDIGEST`, an order-sensitive digest of every query's ranked set; `scripts/rag-parity.mjs` dumps the same rankings as JSON for diffing.
 
 ### The agent drives the IDE itself
 

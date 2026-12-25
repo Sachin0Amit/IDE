@@ -325,9 +325,11 @@ export async function handleApi(req, res, url) {
       const q = String(url.searchParams.get('q') || '').slice(0, 2000);
       const activeFile = String(url.searchParams.get('activeFile') || '');
       const tk = Number(url.searchParams.get('topK'));
+      const pipeline = String(url.searchParams.get('pipeline') || 'hyper');
       const rag = composeContext(room.filesSnapshot(), q, {
         activeFile,
         topK: Number.isInteger(tk) && tk >= 1 ? tk : undefined,
+        pipeline,
       });
       return json(res, 200, {
         ok: true,
