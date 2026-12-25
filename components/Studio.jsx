@@ -684,7 +684,7 @@ export default function Studio() {
     try {
       const r = await room.runFile(path);
       const ok = !!(r && r.ok && !r.error);
-      notif.notify(ok ? `Ran ${path} (${r.durationMs}ms)` : `Run failed: ${path}${r?.error ? ` — ${r.error}` : ''}`, {
+      notif.notify(ok ? `Ran ${path} (${r.durationMs}ms${r.cached ? ', cached' : ''})` : `Run failed: ${path}${r?.error ? ` — ${r.error}` : ''}`, {
         severity: ok ? 'info' : 'error',
         actions: [{ label: 'Show Output', onClick: () => { setPanelOpen(true); setPanelTab('output'); } }],
       });

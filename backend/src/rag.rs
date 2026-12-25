@@ -191,7 +191,7 @@ const MAX_REFS_PER_CHUNK: usize = 32;
 pub fn definition_names(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push = |name: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+    let push = |name: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
         if name.len() < 3 || name.len() > MAX_DEF_NAME {
             return;
         }
@@ -571,36 +571,6 @@ pub struct Hit {
     pub chars: usize,
     pub text: String,
     pub compressed: bool,
-}
-
-/// Rank chunks against the query (legacy single-channel view).
-pub fn search_index(index: &RagIndex, query: &str, top_k: usize) -> Vec<Hit> {
-    let scores = bm25_scores(index, query);
-    let mut hits: Vec<Hit> = Vec::new();
-    for i in 0..index.n {
-        if scores[i] > 0.0 {
-            let c = &index.chunks[i];
-            hits.push(Hit {
-                path: c.path.clone(),
-                start_line: c.start_line,
-                end_line: c.end_line,
-                score: scores[i],
-                chars: c.text.chars().count(),
-                text: c.text.clone(),
-                compressed: false,
-            });
-        }
-    }
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap()
-            .then(a.path.cmp(&b.path))
-            .then(a.start_line.cmp(&b.start_line))
-    });
-    let k = top_k.clamp(1, MAX_TOP_K);
-    hits.truncate(k);
-    hits
 }
 
 // ---------- stage 3: dense channel ----------
@@ -990,8 +960,6 @@ fn coverage_of(index: &RagIndex, entries: &[(usize, f64)], stems: &[String]) -> 
 
 pub struct RetrieveResult {
     pub entries: Vec<(usize, f64)>,
-    pub lex: Vec<f64>,
-    pub dense: Vec<f64>,
     pub expansion: Vec<String>,
     pub candidates: usize,
     pub confidence: f64,
@@ -1057,8 +1025,6 @@ pub fn hyper_retrieve(
     };
     RetrieveResult {
         entries: kept,
-        lex: lex0,
-        dense: dense0,
         expansion: assoc,
         candidates: candidate_count,
         confidence: if top > 0.0 { (top * 2.5).min(1.0) } else { 0.0 },

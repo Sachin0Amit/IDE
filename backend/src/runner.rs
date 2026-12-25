@@ -9,14 +9,138 @@
 use crate::util::{now_ms, safe_join};
 use rand::Rng;
 use serde_json::json;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 const TIMEOUT_MS: u64 = 10_000;
 const MAX_OUTPUT: usize = 256 * 1024;
+
+// ---------- compile cache (sccache/ccache-style, local disk) ----------
+//
+// Compiling the same Rust/C/C++ workspace twice pays the full rustc/gcc
+// latency both times, which dominates repeat-run latency in the sandbox.
+// The cache keys a compiled binary on EVERY input that can change the
+// output: language, entry path, compile argv, the compiler binary itself
+// (path + size + mtime, the ccache trick — no version subprocess needed)
+// and the whole workspace snapshot. Any edit produces a different key, so
+// a stale binary can never be served. Set CS_RUN_CACHE=0 to disable.
+const RUN_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024; // ccache defaults to 5 GB; this sandbox is smaller
+
+fn run_cache_root() -> Option<PathBuf> {
+    let flag = std::env::var("CS_RUN_CACHE").unwrap_or_default().trim().to_lowercase();
+    if ["0", "false", "no", "off"].contains(&flag.as_str()) {
+        return None;
+    }
+    let base = std::env::var("CS_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let root = std::env::var("CS_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            root.join("data")
+        });
+    Some(base.join("run-cache"))
+}
+
+fn stat_identity(p: &Path) -> String {
+    match std::fs::metadata(p) {
+        Ok(m) => format!(
+            "{}|{}|{}",
+            p.to_string_lossy(),
+            m.len(),
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ),
+        Err(_) => p.to_string_lossy().into_owned(),
+    }
+}
+
+/// sha256 over every input that can change the compile output.
+fn cache_key(
+    language: &str,
+    entry_path: &str,
+    compile_args: &[&str],
+    compiler_identity: &str,
+    files: &BTreeMap<String, String>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"cs-run-cache-v1\n");
+    h.update(format!("{}\n{}\n{}\n{}\n", language, entry_path, compile_args.join(" "), compiler_identity));
+    for (p, content) in files.iter() {
+        h.update(format!("{}\n{}\n\x00", p, content));
+    }
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect::<String>().chars().take(32).collect()
+}
+
+fn run_cache_evict(root: &Path) {
+    let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if !m.is_file() {
+                    continue;
+                }
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                total += m.len();
+                entries.push((e.path(), m.len(), mtime));
+            }
+        }
+    }
+    if total <= RUN_CACHE_MAX_BYTES {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mt)| *mt); // LRU: oldest first
+    for (path, size, _) in entries {
+        if total <= RUN_CACHE_MAX_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+static RESOLVED_BINS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// Resolve a bare compiler name to its real path (cached per name).
+fn resolve_bin(name: &str) -> String {
+    let lock = RESOLVED_BINS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = lock.lock() {
+        if let Some(hit) = guard.get(name) {
+            return hit.clone();
+        }
+    }
+    let exe = if cfg!(windows) { format!("{}.exe", name) } else { name.to_string() };
+    let mut out = name.to_string();
+    if let Some(path) = std::env::var_os("PATH") {
+        'outer: for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(&exe);
+            if candidate.is_file() {
+                out = candidate.to_string_lossy().into_owned();
+                break 'outer;
+            }
+        }
+    }
+    if let Ok(mut guard) = lock.lock() {
+        guard.insert(name.to_string(), out.clone());
+    }
+    out
+}
 
 /// Resolve the real rustc binary (a rustup shim needs RUSTUP_HOME, which
 /// the sandboxed child env does not carry, so we follow it to the actual
@@ -417,26 +541,76 @@ async fn run_code_inner(
             compile_args.push(rel_entry.clone());
             compile_args.push("-o".into());
             compile_args.push(bin.to_string());
-            let compiler = if language == "rust" { rustc_bin() } else { def.cmd[0].to_string() };
-            let c1 = spawn_capture(&compiler, &compile_args, dir, TIMEOUT_MS).await;
-            if c1.code != Some(0) {
-                let mut out = c1.stdout.clone();
-                if !c1.stderr.is_empty() {
-                    out.push('\n');
-                    out.push_str(&c1.stderr);
+            let compiler = if language == "rust" { rustc_bin() } else { resolve_bin(def.cmd[0]) };
+            // compile then run — unless a previous run of byte-identical
+            // inputs left a binary in the cache
+            let mut cached = false;
+            let cache_file = run_cache_root().map(|root| {
+                let identity = format!(
+                    "{}|{}",
+                    compiler,
+                    stat_identity(Path::new(&compiler))
+                );
+                let key = cache_key(
+                    language,
+                    entry_path,
+                    &def.cmd.to_vec(),
+                    &identity,
+                    files,
+                );
+                root.join(key)
+            });
+            if let Some(cache_file) = &cache_file {
+                if std::fs::copy(cache_file, dir.join(bin)).is_ok() {
+                    cached = true;
                 }
-                return json!({
-                    "ok": false,
-                    "exitCode": c1.code,
-                    "timedOut": c1.timed_out,
-                    "output": format!("compile error:\n{}", out.trim()),
-                    "durationMs": now_ms().saturating_sub(t0),
-                });
             }
-            spawn_capture(&dir.join(bin).to_string_lossy(), &[], dir, TIMEOUT_MS).await
+            if !cached {
+                let c1 = spawn_capture(&compiler, &compile_args, dir, TIMEOUT_MS).await;
+                if c1.code != Some(0) {
+                    let mut out = c1.stdout.clone();
+                    if !c1.stderr.is_empty() {
+                        out.push('\n');
+                        out.push_str(&c1.stderr);
+                    }
+                    return json!({
+                        "ok": false,
+                        "exitCode": c1.code,
+                        "timedOut": c1.timed_out,
+                        "output": format!("compile error:\n{}", out.trim()),
+                        "durationMs": now_ms().saturating_sub(t0),
+                        "cached": false,
+                    });
+                }
+                // store the freshly compiled binary for the next identical run
+                if let Some(cache_file) = &cache_file {
+                    if let Some(root) = cache_file.parent() {
+                        let _ = std::fs::create_dir_all(root);
+                        let tmp = cache_file.with_extension(format!(
+                            "tmp-{}-{}",
+                            std::process::id(),
+                            now_ms()
+                        ));
+                        if std::fs::copy(dir.join(bin), &tmp).is_ok() {
+                            if std::fs::rename(&tmp, cache_file).is_ok() {
+                                run_cache_evict(root);
+                            } else {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        }
+                    }
+                }
+            }
+            let run_res = spawn_capture(&dir.join(bin).to_string_lossy(), &[], dir, TIMEOUT_MS).await;
+            return finish_run(run_res, t0, cached);
         }
     };
 
+    finish_run(res, t0, false)
+}
+
+/// Shape a captured process result into the wire-format run object.
+fn finish_run(res: Capture, t0: u64, cached: bool) -> serde_json::Value {
     let mut output = res.stdout.clone();
     if !res.stderr.is_empty() {
         output.push('\n');
@@ -455,6 +629,7 @@ async fn run_code_inner(
             output
         },
         "durationMs": now_ms().saturating_sub(t0),
+        "cached": cached,
     })
 }
 
@@ -464,7 +639,6 @@ pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>) ->
         Some(l @ ("python" | "rust" | "javascript")) => l,
         _ => return json!({ "problems": [] }),
     };
-    let content = files.get(entry_path).cloned().unwrap_or_default();
     let dir = std::env::temp_dir().join(format!("cs-check-{}", rand::thread_rng().gen::<u64>()));
     let _ = std::fs::create_dir_all(&dir);
     let result = async {
@@ -472,10 +646,17 @@ pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>) ->
             Some(p) => p,
             None => return json!({ "problems": [] }),
         };
-        if let Some(parent) = entry.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        // materialise the whole snapshot: rustc resolves `mod` files at
+        // compile time, so a multi-file workspace must exist for a clean
+        // Problems panel
+        for (path, content) in files.iter() {
+            if let Some(target) = safe_join(&dir, path) {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&target, content);
+            }
         }
-        let _ = std::fs::write(&entry, content);
 
         let (program, args): (String, Vec<String>) = match language {
             "python" => (python_bin(), vec!["-B".into(), "-s".into(), "-E".into(), "-m".into(), "py_compile".into(), entry.display().to_string()]),

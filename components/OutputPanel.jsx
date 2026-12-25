@@ -15,6 +15,7 @@ export default function OutputPanel({ execs, onRun, activeFile }) {
             <span>{e.path}</span>
             <span>{Number.isFinite(e.ts) ? new Date(e.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'}</span>
             {Number.isFinite(e.durationMs) ? <span>{e.durationMs}ms</span> : null}
+            {e.cached === true ? <span title="Compiled binary was served from the run cache — the compiler was skipped">cached</span> : null}
             <span style={{ color: 'var(--text-faint)' }}>by {e.actor}</span>
           </div>
           <div className="exec-out">{e.output || '(no output)'}</div>

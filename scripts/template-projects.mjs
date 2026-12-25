@@ -143,6 +143,12 @@ const EXPECT = {
     files: ['README.md', 'lib.mjs', 'main.mjs'],
     run: { path: 'main.mjs', language: 'javascript', want: 'modules checked' },
   },
+  'rust-lab': {
+    files: ['README.md', 'graph.rs', 'main.rs'],
+    // multi-file rustc: main.rs declares `mod graph;` which resolves to the
+    // sibling graph.rs because the runner materialises the whole workspace
+    run: { path: 'main.rs', language: 'rust', want: 'rust lab: 12/12 checks passed' },
+  },
 };
 
 async function main() {

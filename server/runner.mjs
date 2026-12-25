@@ -3,6 +3,7 @@
 // resource caps. The gateway API is shaped so a container backend can be
 // swapped in without touching callers.
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -12,6 +13,73 @@ const TIMEOUT_MS = 10_000;
 const MAX_OUTPUT = 256 * 1024;
 const IS_WIN = process.platform === 'win32';
 const BIN_NAME = IS_WIN ? 'a.exe' : 'a.out';
+
+// ---------- compile cache (sccache/ccache-style, local disk) ----------
+//
+// Compiling the same Rust/C/C++ workspace twice pays the full rustc/gcc
+// latency both times, which dominates repeat-run latency in the sandbox.
+// The cache keys a compiled binary on EVERY input that can change the
+// output: language, entry path, compile argv, the compiler binary itself
+// (path + size + mtime, the ccache trick — no version subprocess needed)
+// and the whole workspace snapshot. Any edit produces a different key, so
+// a stale binary can never be served. Set CS_RUN_CACHE=0 to disable.
+const RUN_CACHE_MAX_BYTES = 256 * 1024 * 1024; // ccache defaults to 5 GB; this sandbox is smaller
+
+function runCacheRoot() {
+  if (['0', 'false', 'no', 'off'].includes(String(process.env.CS_RUN_CACHE || '').trim().toLowerCase())) return null;
+  const base = process.env.CS_DATA_DIR
+    ? path.resolve(process.env.CS_DATA_DIR)
+    : path.join(process.env.CS_ROOT ? path.resolve(process.env.CS_ROOT) : process.cwd(), 'data');
+  return path.join(base, 'run-cache');
+}
+
+function statIdentity(p) {
+  try {
+    const st = fs.statSync(p);
+    return `${p}|${st.size}|${Math.round(st.mtimeMs)}`;
+  } catch {
+    return p;
+  }
+}
+
+/** sha256 over every input that can change the compile output. */
+function cacheKey({ language, entryPath, compileArgs, compilerPath, files }) {
+  const h = crypto.createHash('sha256');
+  h.update('cs-run-cache-v1\n');
+  h.update(`${language}\n${entryPath}\n${compileArgs.join(' ')}\n${compilerPath}\n`);
+  for (const p of Object.keys(files).sort()) {
+    h.update(`${p}\n${String(files[p] ?? '')}\n\x00`);
+  }
+  return h.digest('hex').slice(0, 32);
+}
+
+async function runCacheEvict(root) {
+  let entries;
+  try {
+    entries = await fsp.readdir(root);
+  } catch {
+    return;
+  }
+  const stats = [];
+  let total = 0;
+  for (const name of entries) {
+    try {
+      const st = await fsp.stat(path.join(root, name));
+      if (!st.isFile()) continue;
+      stats.push({ name, size: st.size, mtime: st.mtimeMs });
+      total += st.size;
+    } catch { /* raced with another eviction */ }
+  }
+  if (total <= RUN_CACHE_MAX_BYTES) return;
+  stats.sort((a, b) => a.mtime - b.mtime); // LRU: oldest first
+  for (const e of stats) {
+    if (total <= RUN_CACHE_MAX_BYTES) break;
+    try {
+      await fsp.rm(path.join(root, e.name), { force: true });
+      total -= e.size;
+    } catch { /* ignore */ }
+  }
+}
 
 let cachedRustc = undefined;
 let cachedPython = undefined;
@@ -75,6 +143,24 @@ function prefixRel(relEntry) {
   return `./${String(relEntry).replace(/\\/g, '/')}`;
 }
 
+const resolvedBins = new Map();
+
+/** Resolve a bare compiler name to its real path (cached per name). */
+function resolveBin(name) {
+  const hit = resolvedBins.get(name);
+  if (hit !== undefined) return hit;
+  const exe = IS_WIN ? `${name}.exe` : name;
+  const pathEnv = process.env.PATH || '';
+  let out = name;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, exe);
+    if (isFile(candidate)) { out = candidate; break; }
+  }
+  resolvedBins.set(name, out);
+  return out;
+}
+
 // Languages the sandbox can actually run, with the command needed per entry.
 const LANGS = {
   javascript: { exts: ['js', 'mjs', 'cjs'], kind: 'interpreted', cmd: (f) => ['node', [f]] },
@@ -127,20 +213,53 @@ export async function runCode({ language, path: entryPath, files }) {
     const t0 = Date.now();
     const relArg = prefixRel(path.relative(dir, entry));
     let res;
+    let cached = false;
     if (def.kind === 'compiled') {
-      // compile then run, each with its own timeout budget
+      // compile then run, each with its own timeout budget — unless a
+      // previous run of byte-identical inputs left a binary in the cache
       const [cc, cargs, bin] = def.cmd(relArg);
-      const c1 = await spawnCapture(cc, cargs, { cwd: dir, timeoutMs: TIMEOUT_MS });
-      if (c1.timedOut || c1.code !== 0) {
-        const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).slice(0, MAX_OUTPUT).trim();
-        const suffix = c1.timedOut ? `\n[sandbox] timed out after ${TIMEOUT_MS / 1000}s` : '';
-        return {
-          ok: false,
-          exitCode: c1.timedOut ? null : c1.code,
-          timedOut: c1.timedOut,
-          output: `compile error:\n${out}${suffix}`.slice(0, MAX_OUTPUT),
-          durationMs: Date.now() - t0,
-        };
+      const compilerPath = cc === 'gcc' || cc === 'g++' ? resolveBin(cc) : cc;
+      const root = runCacheRoot();
+      let key = null;
+      let cacheFile = null;
+      if (root) {
+        key = cacheKey({
+          language,
+          entryPath,
+          compileArgs: [cc, ...cargs],
+          compilerPath: `${compilerPath}|${statIdentity(compilerPath)}`,
+          files: fileMap,
+        });
+        cacheFile = path.join(root, key);
+        try {
+          await fsp.copyFile(cacheFile, path.join(dir, bin));
+          cached = true;
+        } catch { /* cache miss — compile below */ }
+      }
+      if (!cached) {
+        const c1 = await spawnCapture(cc, cargs, { cwd: dir, timeoutMs: TIMEOUT_MS });
+        if (c1.timedOut || c1.code !== 0) {
+          const out = (c1.stdout + (c1.stderr ? `\n${c1.stderr}` : '')).slice(0, MAX_OUTPUT).trim();
+          const suffix = c1.timedOut ? `\n[sandbox] timed out after ${TIMEOUT_MS / 1000}s` : '';
+          return {
+            ok: false,
+            exitCode: c1.timedOut ? null : c1.code,
+            timedOut: c1.timedOut,
+            output: `compile error:\n${out}${suffix}`.slice(0, MAX_OUTPUT),
+            durationMs: Date.now() - t0,
+            cached: false,
+          };
+        }
+        // store the freshly compiled binary for the next identical run
+        if (root && cacheFile) {
+          try {
+            await fsp.mkdir(root, { recursive: true });
+            const tmp = `${cacheFile}.tmp-${process.pid}-${Date.now()}`;
+            await fsp.copyFile(path.join(dir, bin), tmp);
+            await fsp.rename(tmp, cacheFile);
+            runCacheEvict(root).catch(() => {});
+          } catch { /* cache is best-effort */ }
+        }
       }
       const binCmd = IS_WIN ? path.join(dir, bin) : `./${bin}`;
       res = await spawnCapture(binCmd, [], { cwd: dir, timeoutMs: TIMEOUT_MS });
@@ -160,6 +279,7 @@ export async function runCode({ language, path: entryPath, files }) {
       timedOut: res.timedOut,
       output: res.timedOut ? `${output}\n[sandbox] timed out after ${TIMEOUT_MS / 1000}s`.slice(0, MAX_OUTPUT) : output,
       durationMs: Date.now() - t0,
+      cached,
     };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -264,8 +384,14 @@ export async function checkSyntax({ path: entryPath, files }) {
     const fileMap = files && typeof files === 'object' ? files : {};
     const entry = safeJoin(dir, entryPath);
     if (!entry) return { problems: [] };
-    await fsp.mkdir(path.dirname(entry), { recursive: true });
-    await fsp.writeFile(entry, String(fileMap[entryPath] ?? ''), 'utf8');
+    // materialise the whole snapshot: rustc resolves `mod` files at compile
+    // time, so a multi-file workspace must exist for a clean Problems panel
+    for (const [p, content] of Object.entries(fileMap)) {
+      const target = safeJoin(dir, p);
+      if (!target) continue;
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+      await fsp.writeFile(target, String(content ?? ''), 'utf8');
+    }
     const relArg = prefixRel(path.relative(dir, entry));
     let cmd;
     let args;
