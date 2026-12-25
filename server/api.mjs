@@ -2,9 +2,10 @@
 // shares room state with the WebSocket hub.
 //
 // Security model (mirrors the Rust server):
-// - Reads (GET) stay public so guests can browse a room read-only.
-// - Every state-changing POST other than login/register/logout requires a
-//   valid signed session cookie (401 `{ok:false,error:"sign in required"}`).
+// - Sign-in is an optional identity, not a gate: every route — GET and
+//   POST, including run, terminal, agents, checkpoints and AI — works for
+//   guests. A signed session cookie only attributes exec/terminal events
+//   to the account; guests fall back to their client-declared name.
 // - Origin/Host consistency is enforced on POSTs (isAllowedOrigin).
 // - /api/preview only serves .html/.htm files under a sandbox CSP.
 import { getRoom, roomCount, templateList } from './rooms.mjs';
@@ -70,21 +71,12 @@ function clientIp(req) {
   return String(addr).replace(/^::ffff:/, '');
 }
 
-function requireAuth(req, res) {
-  const user = currentUser(req);
-  if (!user) {
-    try { req.resume(); } catch { /* ignore */ }
-    json(res, 401, { ok: false, error: 'sign in required' });
-    return null;
-  }
-  return user;
+// Attribution for an action performed over HTTP: a signed-in session pins
+// it to the account; guests fall back to the client-declared name.
+// Sign-in is an optional identity, not a feature gate.
+function guestName(name) {
+  return String(name || '').trim().slice(0, 24) || 'guest';
 }
-
-const PUBLIC_POSTS = new Set([
-  'POST /api/auth/login',
-  'POST /api/auth/register',
-  'POST /api/auth/logout',
-]);
 
 export async function handleApi(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
@@ -93,11 +85,10 @@ export async function handleApi(req, res, url) {
       return json(res, 403, { error: 'forbidden origin' });
     }
     setApiSecurityHeaders(res);
-    let actor = null;
-    if (req.method === 'POST' && !PUBLIC_POSTS.has(route)) {
-      actor = requireAuth(req, res);
-      if (!actor) return;
-    }
+    // Sign-in is an optional identity, not a gate: every route (run,
+    // terminal, agents, checkpoints, AI, …) works for guests too. A session
+    // cookie only attributes the action to the account in exec/terminal logs.
+    const actor = req.method === 'POST' ? currentUser(req) : null;
     if (route === 'GET /api/health') {
       return json(res, 200, {
         ok: true,
@@ -130,7 +121,7 @@ export async function handleApi(req, res, url) {
       if (!language || language === 'html') {
         return json(res, 400, { error: 'only javascript/python/c/c++/perl/rust files can run' });
       }
-      const execActor = actor.username || 'user';
+      const execActor = actor?.username || guestName(body.name);
       const r = await runCode({ language, path: p, files: room.filesSnapshot() });
       broadcastExec(room, p, r, execActor);
       return json(res, 200, r);
@@ -154,7 +145,7 @@ export async function handleApi(req, res, url) {
       const body = await readBody(req);
       const room = getRoom(body.room);
       const cmd = String(body.cmd || '');
-      const termActor = actor.username || 'user';
+      const termActor = actor?.username || guestName(body.name);
       const r = await runTerminalCommand(room, cmd);
       if (cmd.trim()) {
         r.entry = room.recordTerminal(termActor, cmd.trim(), r.output || '', !!r.clear);

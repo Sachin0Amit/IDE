@@ -3,10 +3,11 @@
 // verify CRDT convergence, presence, chat, voice signalling, the
 // stale-struct guard, the sandboxed runner (rust), auth and optionally agents.
 //
-// Since the auth hardening, every write (Yjs updates, chat, voice, and the
-// mutating REST endpoints) requires a signed-in session, so this test signs
-// in first and passes the session cookie on both the API calls and the
-// WebSocket upgrade (exactly what a signed-in browser does).
+// Sign-in is an optional identity, not a feature gate: guests hold full
+// write access. This test exercises BOTH paths — a signed-in session
+// (cookie on the API calls and the WebSocket upgrade, like a signed-in
+// browser) and cookie-less guests (CRDT writes, run, terminal, checkpoint)
+// to keep the no-gatekeeping policy from regressing on either backend.
 //
 //   node scripts/protocol-smoke.mjs            # assumes the server on :3000
 //   node scripts/protocol-smoke.mjs --with-ai  # also run live AI agent checks
@@ -238,7 +239,32 @@ async function main() {
   const replay = await api(`/api/replay?room=${ROOM}`);
   ok('replay events exist', Array.isArray(replay.data?.events) && replay.data.events.length > 0);
 
-  console.log('\n[9] auth: register, cookie session, me, logout');
+  console.log('\n[9] guests: sign-in is optional — no feature gate');
+  // WebSocket: a cookie-less client must be a full peer (CRDT writes land).
+  const guest = connect('GuestZoe', '#c678dd', null);
+  await new Promise((resolve, reject) => {
+    guest.ws.once('open', resolve);
+    guest.ws.once('error', reject);
+  });
+  await waitFor('guest hello', () => guest.hello !== null);
+  ok('guest socket accepted without a cookie', !guest.closed && guest.hello !== null);
+  guest.doc.getText('file:guest.js').insert(0, 'guest-written');
+  ok('guest CRDT write propagates to signed-in peers', await waitFor('guest update', () =>
+    alice.doc.getText('file:guest.js').toString() === 'guest-written'));
+  guest.ws.close();
+
+  // REST: cookie-less POSTs to run/terminal/checkpoint must never 401.
+  const guestRun = await api('/api/run', { room: ROOM, path: 'hello.py', name: 'GuestZoe' });
+  ok('guest can run code (no 401)', guestRun.status === 200 && guestRun.data?.ok === true,
+    JSON.stringify(guestRun.data).slice(0, 120));
+  const guestTerm = await api('/api/terminal', { room: ROOM, cmd: 'ls', name: 'GuestZoe' });
+  ok('guest can use the terminal (no 401)', guestTerm.status === 200 && (guestTerm.data?.output || '').includes('smoke.rs'));
+  const guestCp = await api('/api/checkpoint', { room: ROOM, label: 'guest checkpoint' });
+  ok('guest can save a checkpoint (no 401)', guestCp.data?.ok === true);
+  ok('guest run attributed to the declared name', await waitFor('guest exec', () =>
+    bob.execs.some((m) => m.msg?.actor === 'GuestZoe')));
+
+  console.log('\n[10] auth: register, cookie session, me, logout');
   const user = 'smoke_' + Math.random().toString(36).slice(2, 8);
   const reg2 = await api('/api/auth/register', { username: user, password: 'secret12' });
   ok('register returns user', reg2.data?.ok === true && reg2.data?.user?.username === user);
@@ -250,7 +276,7 @@ async function main() {
   ok('logout ok', out.data?.ok === true);
 
   if (WITH_AI) {
-    console.log('\n[10] legacy AI agent (Z.AI) round trip');
+    console.log('\n[11] legacy AI agent (Z.AI) round trip');
     const agent = await api('/api/agent', { room: ROOM, message: 'Reply with exactly: smoke-ready', mode: 'ask' }, COOKIE);
     ok('agent accepted (202)', agent.status === 202);
     const gotDone = await waitFor('legacy agent done', () =>
@@ -259,7 +285,7 @@ async function main() {
     const hasLegacyErr = aiMsgs.some((t) => /^Agent error:/i.test(t));
     ok('legacy agent replied cleanly without error', gotDone && !hasLegacyErr, aiMsgs.join(' | ').slice(0, 200));
 
-    console.log('\n[11] multi-agent engine (spawn → status → done)');
+    console.log('\n[12] multi-agent engine (spawn → status → done)');
     const spawn = await api('/api/ai/agents', { room: ROOM, task: 'Say "smoke agents work" and do nothing else. Use {"say": "...", "actions": []}.', speed: 'fast' }, COOKIE);
     const agentId = spawn.data?.agent?.id;
     ok('agent spawned', spawn.data?.ok === true && !!agentId);
@@ -270,10 +296,10 @@ async function main() {
     const finalAgent = (bob.agentsRoster || []).find((a) => a.id === agentId);
     ok('agent completed with state=done and no error', finished && finalAgent?.state === 'done' && !finalAgent?.error, JSON.stringify(finalAgent));
   } else {
-    console.log('\n[10-11] live AI agent checks skipped (pass --with-ai to enable)');
+    console.log('\n[11-12] live AI agent checks skipped (pass --with-ai to enable)');
   }
 
-  console.log('\n[12] demo bots');
+  console.log('\n[13] demo bots');
   const demo = await api('/api/demo', { room: ROOM, on: true, count: 2 }, COOKIE);
   ok('demo bots started', demo.data?.ok === true && demo.data?.bots?.length === 2);
   const roster = await api(`/api/ai/agents?room=${ROOM}`);

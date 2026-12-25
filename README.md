@@ -158,7 +158,7 @@ cloudstudio/
 
 ### Sign in
 
-Press **sign in** in the status bar (or the account button in the activity bar) to create a username/password account or sign in to an existing one. Identity is stored with scrypt-hashed passwords in `data/users.json` (gitignored) and an httpOnly session cookie, and it pins your name and colour in every room. **Editing, chat, voice, running code and the terminal require a signed-in account** — guests can browse rooms read-only (watch peers, cursors and the live feed, and see the AI work) and can sign in at any time from the account button to start editing.
+Sign-in is **optional** — nothing is gated behind an account. Press **sign in** in the status bar (or the account button in the activity bar) to create a username/password account or sign in to an existing one. Identity is stored with scrypt-hashed passwords in `data/users.json` (gitignored) and an httpOnly session cookie, and it pins your name and colour in every room. Guests get exactly the same features as signed-in users — editing, chat, voice, running code, the terminal, checkpoints, agents and AI — attributed under the name they pick in the room; signing in simply pins that identity (and colour) across rooms and reloads. Auth routes (`/api/auth/*`) exist for account creation, login, logout and `me`, and no route ever returns "sign in required".
 
 ### Voice conference
 
@@ -170,7 +170,7 @@ Open the same room URL in several browsers (or share it with your team): editing
 
 ### Project templates
 
-The Welcome page's template gallery (and `+` in the command palette, or a direct `?template=python-lab` URL) opens a **fresh room** seeded from `server/templates.json` — shared verbatim by both backends, so the Rust and Node servers can never disagree. Each template is a small, real, self-testing project: the Python algorithms lab (23 checks across `graph.py`/`dp.py`/`stats.py`), a single-file HTML dashboard with canvas charts, a C11 growable-array toolkit, a modern-JS module kit, and the starter playground. Metadata is served by `GET /api/templates`; rooms are seeded server-side on first access — creating one needs no write auth, only editing it does. Adding your own is one JSON entry with a files map.
+The Welcome page's template gallery (and `+` in the command palette, or a direct `?template=python-lab` URL) opens a **fresh room** seeded from `server/templates.json` — shared verbatim by both backends, so the Rust and Node servers can never disagree. Each template is a small, real, self-testing project: the Python algorithms lab (23 checks across `graph.py`/`dp.py`/`stats.py`), a single-file HTML dashboard with canvas charts, a C11 growable-array toolkit, a modern-JS module kit, and the starter playground. Metadata is served by `GET /api/templates`; rooms are seeded server-side on first access — no account needed at any point, from creating a room to editing it. Adding your own is one JSON entry with a files map.
 
 ### Running code
 
@@ -219,7 +219,7 @@ Outputs:
 
 > **Note:** On desktop, configure AI providers in **Settings → AI Providers** (or via environment variables). The sandboxed Z.AI Node helper is only used when running from the repo checkout with Node installed.
 
-Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end. The script registers its own throw-away account first (writes require a session), then passes the cookie on the API calls and the WebSocket upgrade exactly like a signed-in browser. The runner stress test `node scripts/stress-languages.mjs` signs in the same way.
+Protocol self-test against a running server: `node scripts/protocol-smoke.mjs` — two real Yjs clients converge, chat, voice signalling, the sandbox runner, auth and the agent engine are all exercised end-to-end. It also checks the guest path: unauthenticated sockets and cookie-less POSTs to run/terminal must hold full write access (sign-in is identity, not a gate). The script registers its own throw-away account for the signed-in paths, then passes the cookie on the API calls and the WebSocket upgrade exactly like a signed-in browser. The runner stress test `node scripts/stress-languages.mjs` signs in the same way.
 
 ### AI
 

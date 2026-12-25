@@ -5,7 +5,6 @@ import * as Y from 'yjs';
 import { applyAwarenessUpdate } from 'y-protocols/awareness.js';
 import { getRoom } from './rooms.mjs';
 import { isAllowedOrigin } from './api.mjs';
-import { cookieFromReq, userForCookie, SESSION_COOKIE } from './auth.mjs';
 
 const WS_SLOTS_PER_IP = 24;
 const wsSlots = new Map();
@@ -120,8 +119,8 @@ export function attachWs(httpServer) {
     const color = HEX_COLOR_RE.test(rawColor) ? rawColor : '#4f8cff';
     const room = getRoom(roomName);
     const isBridge = url.searchParams.get('bridge') === '1';
-    const user = userForCookie(cookieFromReq(req, SESSION_COOKIE));
-    const canWrite = !!user || isBridge;
+    // Sign-in is an optional identity, not a gate: guests hold full write
+    // access (Yjs updates, chat, voice). Bridge sockets stay RPC-only.
     const meta = { id: crypto.randomBytes(6).toString('hex'), name, color, clientId: null };
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
@@ -136,14 +135,12 @@ export function attachWs(httpServer) {
     ws.on('message', (data, isBinary) => {
       try {
         if (isBinary) {
-          // Bridge sockets are RPC-only and guests are read-only: neither may
-          // push CRDT document updates.
+          // Bridge sockets are RPC-only: they never push CRDT document updates.
           if (isBridge) return;
           const arr = data instanceof Uint8Array ? data : new Uint8Array(data);
           if (arr.length < 1) return;
           const payload = arr.subarray(1);
           if (arr[0] === PREFIX_Y) {
-            if (!canWrite) return;
             // Only accept structs and delete-set entries owned by clients this
             // room already knows. A stale tab from before a server restart
             // would otherwise push old state back into a fresh room.
@@ -199,13 +196,11 @@ export function attachWs(httpServer) {
           room.knownClients.add(cid);
           room.sendPresence();
         } else if (msg.t === 'chat') {
-          if (!canWrite) return;
           const text = String(msg.text || '').slice(0, 4000);
           if (!text.trim()) return;
           const e = room.appendLog({ type: 'chat', role: 'user', author: name, text });
           room.broadcastJson({ t: 'chat', msg: { id: e.id, ts: e.ts, type: 'chat', role: 'user', author: name, text } });
         } else if (msg.t === 'voice' && meta.clientId != null) {
-          if (!canWrite) return;
           const from = meta.clientId;
           if (msg.kind === 'join') {
             // tell the joiner who is already in the call (excluding self); tell everyone else

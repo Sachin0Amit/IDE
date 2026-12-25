@@ -2,9 +2,10 @@
 // same request/response shapes, same status codes.
 //
 // Security model (mirrors the Node server):
-// - Reads (GET) stay public so guests can browse a room read-only.
-// - Every state-changing POST other than login/register requires a valid
-//   signed session cookie (401 `{ok:false,error:"sign in required"}`).
+// - Sign-in is an optional identity, not a gate: every route — GET and
+//   POST, including run, terminal, agents, checkpoints and AI — works for
+//   guests. A signed session cookie only attributes exec/terminal events
+//   to the account; guests fall back to their client-declared name.
 // - Origin/Host checks for state-changing requests live in the server
 //   middleware (`origin_allowed`, called from `main.rs` and `hub.rs`).
 // - `/api/preview` only serves `.html`/`.htm` files under a sandbox CSP.
@@ -104,14 +105,18 @@ fn user_from_headers(app: &AppState, headers: &HeaderMap) -> Option<Value> {
     app.auth.user_for_cookie(cookie.as_deref())
 }
 
-fn require_auth(app: &AppState, headers: &HeaderMap) -> Result<Value, Response> {
-    match user_from_headers(app, headers) {
-        Some(user) => Ok(user),
-        None => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "sign in required" })),
-        )
-            .into_response()),
+/// Attribution for an action: a signed-in account wins; otherwise the
+/// client-declared name, otherwise "guest". Sign-in is an optional
+/// identity, not a feature gate (parity with server/api.mjs guestName).
+fn actor_name(user: Option<&Value>, fallback: &str) -> String {
+    if let Some(u) = user {
+        return username_of(u);
+    }
+    let n = fallback.trim();
+    if n.is_empty() {
+        "guest".to_string()
+    } else {
+        truncate_chars(n, 24)
     }
 }
 
@@ -235,10 +240,9 @@ async fn api_run(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let user = match require_auth(&app, &headers) {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
+    // Optional identity: guests may run code too — sign-in is not a gate;
+    // the session cookie only attributes the exec event to the account.
+    let user = user_from_headers(&app, &headers);
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let path = s(&b, "path");
@@ -261,7 +265,7 @@ async fn api_run(
     };
     let result = run_code(language, &path, &snapshot).await;
     drop(_permit);
-    let actor = username_of(&user);
+    let actor = actor_name(user.as_ref(), &s(&b, "name"));
     let exec = room.broadcast_exec(&actor, &path, &result);
     room.broadcast_json(&exec, None);
     Json(result).into_response()
@@ -269,12 +273,8 @@ async fn api_run(
 
 async fn api_agent(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let message = truncate_chars(&s(&b, "message"), 4000);
@@ -304,14 +304,13 @@ async fn api_terminal(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let user = match require_auth(&app, &headers) {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
+    // Optional identity (see api_run): the session cookie attributes the
+    // terminal entry; guests fall back to their declared name.
+    let user = user_from_headers(&app, &headers);
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let cmd = s(&b, "cmd");
-    let actor = username_of(&user);
+    let actor = actor_name(user.as_ref(), &s(&b, "name"));
     let first = cmd.trim().split_whitespace().next().unwrap_or("");
     let _permit = if matches!(first, "run" | "python" | "node") {
         match app.run_sem.clone().acquire_owned().await {
@@ -336,12 +335,8 @@ async fn api_terminal(
 
 async fn api_check(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let path = s(&b, "path");
@@ -360,12 +355,8 @@ async fn api_check(
 
 async fn api_check_all(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let files: Vec<String> = room
@@ -401,12 +392,8 @@ async fn api_check_all(
 
 async fn api_checkpoint(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let raw_label = s(&b, "label");
@@ -599,12 +586,8 @@ async fn ai_providers_get(State(app): State<Arc<AppState>>) -> Response {
 
 async fn ai_providers_post(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     if let Some(active) = b.get("active") {
         if active.is_object() {
@@ -639,12 +622,8 @@ async fn ai_providers_post(
 
 async fn ai_test(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let provider = s(&b, "provider");
     match app.ai.test_provider(&provider).await {
@@ -655,12 +634,8 @@ async fn ai_test(
 
 async fn ai_chat(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let messages = b.get("messages").cloned().unwrap_or(json!([]));
     match app
@@ -696,12 +671,8 @@ async fn ai_agents_get(
 
 async fn ai_agents_post(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let task = s(&b, "task").trim().to_string();
@@ -736,12 +707,8 @@ fn non_empty(v: String) -> Option<String> {
 
 async fn ai_agents_stop(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     if b.get("all").and_then(|a| a.as_bool()).unwrap_or(false) {
@@ -754,12 +721,8 @@ async fn ai_agents_stop(
 
 async fn ai_policy(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room_name = s(&b, "room");
     let room = room_or!(
@@ -774,12 +737,8 @@ async fn ai_policy(
 
 async fn ai_approval(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let ok = b.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -802,12 +761,8 @@ async fn ai_bridge(
 
 async fn demo_post(
     State(app): State<Arc<AppState>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_auth(&app, &headers) {
-        return resp;
-    }
     let b = parse_body(&body);
     let room = room_or!(app, &s(&b, "room"));
     let on = b.get("on").map(|v| *v != json!(false)).unwrap_or(true);
