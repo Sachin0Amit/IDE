@@ -158,7 +158,7 @@ export async function handleApi(req, res, url) {
       const room = getRoom(body.room);
       const p = String(body.path || '');
       if (!room.filePaths().includes(p)) return json(res, 404, { error: 'file not found' });
-      const r = await checkSyntax({ path: p, files: room.filesSnapshot() });
+      const r = await checkSyntax({ path: p, files: room.filesSnapshot(), fresh: body.fresh === true });
       return json(res, 200, r);
     }
     if (route === 'POST /api/check-all') {
@@ -167,11 +167,13 @@ export async function handleApi(req, res, url) {
       const files = room.filePaths().filter((p) => /\.(js|mjs|cjs|py|rs)$/i.test(p)).slice(0, 30);
       const snapshot = room.filesSnapshot();
       const problems = [];
+      let cachedCount = 0;
       for (const p of files) {
-        const r = await checkSyntax({ path: p, files: snapshot });
+        const r = await checkSyntax({ path: p, files: snapshot, fresh: body.fresh === true });
+        if (r.cached) cachedCount++;
         problems.push(...(r.problems || []));
       }
-      return json(res, 200, { problems, checked: files.length });
+      return json(res, 200, { problems, checked: files.length, cachedCount });
     }
     if (route === 'POST /api/checkpoint') {
       const body = await readBody(req);

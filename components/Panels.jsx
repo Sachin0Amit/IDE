@@ -4,7 +4,12 @@ import { IconWarn, FileChip, IconPlay, IconUndo } from './Icons.jsx';
 
 // Problems panel (IntelliJ / VS Code): syntax problems detected by the
 // sandboxed checker, click to jump to the offending line.
-export function ProblemsPanel({ problems, checking, onRefresh, onOpen, onJump }) {
+export function ProblemsPanel({ problems, checking, cached, onRefresh, onOpen, onJump }) {
+  const verdict = checking
+    ? 'Checking…'
+    : problems.length === 0
+      ? 'No problems detected'
+      : `${problems.length} problem${problems.length > 1 ? 's' : ''}`;
   return (
     <div className="problems">
       <div className="problems-bar">
@@ -12,7 +17,8 @@ export function ProblemsPanel({ problems, checking, onRefresh, onOpen, onJump })
           <IconPlay />
         </button>
         <span className="problems-count">
-          {checking ? 'Checking…' : problems.length === 0 ? 'No problems detected' : `${problems.length} problem${problems.length > 1 ? 's' : ''}`}
+          {verdict}
+          {!checking && cached ? ' · cached' : ''}
         </span>
       </div>
       {problems.map((p, i) => (

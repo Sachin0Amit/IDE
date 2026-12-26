@@ -30,21 +30,33 @@ const MAX_OUTPUT: usize = 256 * 1024;
 // and the whole workspace snapshot. Any edit produces a different key, so
 // a stale binary can never be served. Set CS_RUN_CACHE=0 to disable.
 const RUN_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024; // ccache defaults to 5 GB; this sandbox is smaller
+const CHECK_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024; // verdict JSONs are tiny — thousands fit well under this
 
-fn run_cache_root() -> Option<PathBuf> {
-    let flag = std::env::var("CS_RUN_CACHE").unwrap_or_default().trim().to_lowercase();
-    if ["0", "false", "no", "off"].contains(&flag.as_str()) {
-        return None;
-    }
-    let base = std::env::var("CS_DATA_DIR")
+fn cache_base() -> PathBuf {
+    std::env::var("CS_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             let root = std::env::var("CS_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             root.join("data")
-        });
-    Some(base.join("run-cache"))
+        })
+}
+
+fn run_cache_root() -> Option<PathBuf> {
+    let flag = std::env::var("CS_RUN_CACHE").unwrap_or_default().trim().to_lowercase();
+    if ["0", "false", "no", "off"].contains(&flag.as_str()) {
+        return None;
+    }
+    Some(cache_base().join("run-cache"))
+}
+
+fn check_cache_root() -> Option<PathBuf> {
+    let flag = std::env::var("CS_CHECK_CACHE").unwrap_or_default().trim().to_lowercase();
+    if ["0", "false", "no", "off"].contains(&flag.as_str()) {
+        return None;
+    }
+    Some(cache_base().join("check-cache"))
 }
 
 fn stat_identity(p: &Path) -> String {
@@ -82,6 +94,10 @@ fn cache_key(
 }
 
 fn run_cache_evict(root: &Path) {
+    evict_cache_dir(root, RUN_CACHE_MAX_BYTES);
+}
+
+fn evict_cache_dir(root: &Path, max_bytes: u64) {
     let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new();
     let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(root) {
@@ -101,18 +117,56 @@ fn run_cache_evict(root: &Path) {
             }
         }
     }
-    if total <= RUN_CACHE_MAX_BYTES {
+    if total <= max_bytes {
         return;
     }
     entries.sort_by_key(|(_, _, mt)| *mt); // LRU: oldest first
     for (path, size, _) in entries {
-        if total <= RUN_CACHE_MAX_BYTES {
+        if total <= max_bytes {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
         }
     }
+}
+
+/// sha256 over every input that can change the check verdict — same scheme
+/// as the run cache: language, entry path, the checker binary identity and
+/// the whole workspace snapshot (a checker reads sibling `mod` files too).
+fn check_key(
+    language: &str,
+    entry_path: &str,
+    checker_identity: &str,
+    files: &BTreeMap<String, String>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"cs-check-cache-v1\n");
+    h.update(format!("{}\n{}\n{}\n", language, entry_path, checker_identity));
+    for (p, content) in files.iter() {
+        h.update(format!("{}\n{}\n\x00", p, content));
+    }
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect::<String>().chars().take(32).collect()
+}
+
+/// Store a verdict JSON atomically (tmp + rename); best-effort.
+fn cache_store_json(file: &Path, body: &str) -> bool {
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = file.with_extension(format!("tmp-{}-{}", std::process::id(), now_ms()));
+    if std::fs::write(&tmp, body).is_ok() {
+        if std::fs::rename(&tmp, file).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    false
+}
+
+fn cache_read_json(file: &Path) -> Option<serde_json::Value> {
+    std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
 static RESOLVED_BINS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -140,6 +194,25 @@ fn resolve_bin(name: &str) -> String {
         guard.insert(name.to_string(), out.clone());
     }
     out
+}
+
+/// Identity of the binary a syntax check will run (feeds the cache key so a
+/// toolchain upgrade invalidates stored verdicts — the ccache trick).
+fn checker_identity(language: &str) -> String {
+    match language {
+        "python" => {
+            let b = python_bin();
+            format!("{}|{}", b, stat_identity(Path::new(&b)))
+        }
+        "rust" => {
+            let b = rustc_bin();
+            format!("{}|{}", b, stat_identity(Path::new(&b)))
+        }
+        _ => {
+            let b = resolve_bin("node");
+            format!("{}|{}", b, stat_identity(Path::new(&b)))
+        }
+    }
 }
 
 /// Resolve the real rustc binary (a rustup shim needs RUSTUP_HOME, which
@@ -323,14 +396,24 @@ pub(crate) async fn spawn_capture_with_env(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return Capture {
-                code: Some(-1),
-                timed_out: false,
-                stdout: String::new(),
-                stderr: format!("\n[sandbox] {}", e),
+    let mut attempts = 0u32;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(c) => break c,
+            Err(e) => {
+                // Linux ETXTBSY: the freshly materialised binary still has a
+                // write handle closing — transient, retry briefly
+                if attempts < 5 && e.raw_os_error() == Some(26) {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                return Capture {
+                    code: Some(-1),
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: format!("\n[sandbox] {}", e),
+                };
             }
         }
     };
@@ -533,7 +616,13 @@ async fn run_code_inner(
             } else {
                 def.cmd[0].to_string()
             };
-            spawn_capture(&program, &args, dir, TIMEOUT_MS).await
+            let res = spawn_capture(&program, &args, dir, TIMEOUT_MS).await;
+            // an interpreted program that ran to completion parsed fine —
+            // that IS a clean check of the same inputs
+            if res.code == Some(0) && !res.timed_out {
+                remember_runnable(language, entry_path, files);
+            }
+            res
         }
         Kind::Compiled => {
             let bin = if cfg!(windows) { "a.exe" } else { "a.out" };
@@ -561,8 +650,14 @@ async fn run_code_inner(
                 root.join(key)
             });
             if let Some(cache_file) = &cache_file {
-                if std::fs::copy(cache_file, dir.join(bin)).is_ok() {
+                // copy to a sibling then rename: the executed inode is
+                // brand-new, so a concurrently-exec'd binary can never carry
+                // a stale write handle (ETXTBSY under burst concurrency)
+                let tmp_bin = dir.join(format!("{bin}.tmp"));
+                if std::fs::copy(cache_file, &tmp_bin).is_ok() && std::fs::rename(&tmp_bin, dir.join(bin)).is_ok() {
                     cached = true;
+                } else {
+                    let _ = std::fs::remove_file(&tmp_bin);
                 }
             }
             if !cached {
@@ -601,6 +696,9 @@ async fn run_code_inner(
                     }
                 }
             }
+            // a successful compile (fresh or cached binary) proves the entry
+            // is clean — the Problems panel reuses this verdict for free
+            remember_runnable(language, entry_path, files);
             let run_res = spawn_capture(&dir.join(bin).to_string_lossy(), &[], dir, TIMEOUT_MS).await;
             return finish_run(run_res, t0, cached);
         }
@@ -634,11 +732,32 @@ fn finish_run(res: Capture, t0: u64, cached: bool) -> serde_json::Value {
 }
 
 /// Syntax check ("Problems" panel). Never executes user code, 5s timeout.
-pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>) -> serde_json::Value {
+/// The verdict is cached on every input that can change it (language, entry,
+/// checker identity, whole snapshot), so repeat checks — F8 again, check-all
+/// passes, and especially the auto-check right after an unchanged run — skip
+/// the compiler entirely. Set CS_CHECK_CACHE=0 to disable.
+pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>, fresh: bool) -> serde_json::Value {
     let language = match language_for(entry_path) {
         Some(l @ ("python" | "rust" | "javascript")) => l,
         _ => return json!({ "problems": [] }),
     };
+    let identity = checker_identity(language);
+    let cache_file = if fresh {
+        None
+    } else {
+        check_cache_root().map(|root| root.join(check_key(language, entry_path, &identity, files)))
+    };
+    if let Some(cache_file) = &cache_file {
+        if let Some(hit) = cache_read_json(cache_file) {
+            if hit.get("problems").and_then(|p| p.as_array()).is_some() {
+                return json!({
+                    "problems": hit.get("problems").cloned().unwrap_or_default(),
+                    "exitCode": hit.get("exitCode").cloned().unwrap_or(json!(0)),
+                    "cached": true,
+                });
+            }
+        }
+    }
     let dir = std::env::temp_dir().join(format!("cs-check-{}", rand::thread_rng().gen::<u64>()));
     let _ = std::fs::create_dir_all(&dir);
     let result = async {
@@ -670,11 +789,44 @@ pub async fn check_syntax(entry_path: &str, files: &BTreeMap<String, String>) ->
                 problems.push(problem);
             }
         }
-        json!({ "problems": problems, "exitCode": res.code })
+        let verdict = json!({ "problems": problems, "exitCode": res.code });
+        // store the verdict for the next identical check. Non-deterministic
+        // outcomes (timeout, spawn failure) are never stored.
+        if let Some(cache_file) = &cache_file {
+            if !res.timed_out && res.code.is_some() && res.code != Some(-1) {
+                if cache_store_json(cache_file, &verdict.to_string()) {
+                    if let Some(root) = cache_file.parent() {
+                        evict_cache_dir(root, CHECK_CACHE_MAX_BYTES);
+                    }
+                }
+            }
+        }
+        json!({
+            "problems": verdict.get("problems").cloned().unwrap_or_default(),
+            "exitCode": res.code,
+            "cached": false,
+        })
     }
     .await;
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// Called by run_code after a run PROVED the entry compiles/parses: a
+/// successful run implies a clean check of the same inputs (a strictly
+/// harder test than the checker performs), so the Problems panel gets its
+/// verdict for free instead of paying a second compiler invocation right
+/// after every run. Best-effort.
+fn remember_runnable(language: &str, entry_path: &str, files: &BTreeMap<String, String>) {
+    if !matches!(language, "python" | "javascript" | "rust") {
+        return;
+    }
+    let Some(root) = check_cache_root() else {
+        return;
+    };
+    let key = check_key(language, entry_path, &checker_identity(language), files);
+    cache_store_json(&root.join(key), r#"{"problems":[],"exitCode":0}"#);
+    evict_cache_dir(&root, CHECK_CACHE_MAX_BYTES);
 }
 
 /// Parse a compiler/interpreter stderr dump into a single {path, line,
@@ -826,7 +978,7 @@ mod tests {
     async fn check_syntax_skips_unsupported_languages() {
         let mut files = BTreeMap::new();
         files.insert("main.c".to_string(), "int main() { return 0; }".to_string());
-        let r = check_syntax("main.c", &files).await;
+        let r = check_syntax("main.c", &files, false).await;
         assert_eq!(r["problems"], json!([]));
     }
 }

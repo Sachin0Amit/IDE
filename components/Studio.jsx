@@ -249,6 +249,7 @@ export default function Studio() {
   // ---------- features ----------
   const [searchQuery, setSearchQuery] = useState('');
   const [problems, setProblems] = useState([]);
+  const [problemsCached, setProblemsCached] = useState(false);
   const [checking, setChecking] = useState(false);
   const [review, setReview] = useState(null);
   const [selectedDiffId, setSelectedDiffId] = useState('');
@@ -633,7 +634,10 @@ export default function Studio() {
       });
       if (!res.ok) throw new Error(`check failed (${res.status})`);
       const data = await res.json();
-      if (checkAbortRef.current === ac) setProblems(data.problems || []);
+      if (checkAbortRef.current === ac) {
+        setProblems(data.problems || []);
+        setProblemsCached(data.cached === true);
+      }
     } catch (e) {
       if (e?.name !== 'AbortError') notif.notify(`Problem check failed: ${e.message}`, { severity: 'warn' });
     } finally {
@@ -660,6 +664,7 @@ export default function Studio() {
       const data = await res.json();
       if (checkAbortRef.current !== ac) return;
       setProblems(data.problems || []);
+      setProblemsCached((data.cachedCount || 0) >= (data.checked || 1));
       if ((data.problems || []).length) {
         setPanelOpen(true);
         setPanelTab('problems');
@@ -1848,7 +1853,7 @@ export default function Studio() {
                   {id === 'terminal' ? <Terminal room={roomName} actor={user.name} events={room.terminalEvents} injected={terminalFeed} /> : null}
                   {id === 'output' ? <div className="panel-scroll"><OutputPanel execs={room.execs} onRun={() => run()} activeFile={activePath} /></div> : null}
                   {id === 'problems' ? (
-                    <ProblemsPanel problems={problems} checking={checking} onRefresh={() => checkProblems(activePath)} onOpen={(p) => openFile(p, safeActiveGroup)} onJump={jumpToLine} />
+                    <ProblemsPanel problems={problems} checking={checking} cached={problemsCached} onRefresh={() => checkProblems(activePath)} onOpen={(p) => openFile(p, safeActiveGroup)} onJump={jumpToLine} />
                   ) : null}
                   {id === 'review' ? <div className="panel-scroll"><AgentReview review={review} onRevert={revertFile} onOpen={(p) => openFile(p, safeActiveGroup)} /></div> : null}
                   {id === 'diff' ? (

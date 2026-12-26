@@ -24,13 +24,22 @@ const BIN_NAME = IS_WIN ? 'a.exe' : 'a.out';
 // and the whole workspace snapshot. Any edit produces a different key, so
 // a stale binary can never be served. Set CS_RUN_CACHE=0 to disable.
 const RUN_CACHE_MAX_BYTES = 256 * 1024 * 1024; // ccache defaults to 5 GB; this sandbox is smaller
+const CHECK_CACHE_MAX_BYTES = 32 * 1024 * 1024; // verdict JSONs are tiny — thousands fit well under this
+
+function cacheBase() {
+  return process.env.CS_DATA_DIR
+    ? path.resolve(process.env.CS_DATA_DIR)
+    : path.join(process.env.CS_ROOT ? path.resolve(process.env.CS_ROOT) : process.cwd(), 'data');
+}
 
 function runCacheRoot() {
   if (['0', 'false', 'no', 'off'].includes(String(process.env.CS_RUN_CACHE || '').trim().toLowerCase())) return null;
-  const base = process.env.CS_DATA_DIR
-    ? path.resolve(process.env.CS_DATA_DIR)
-    : path.join(process.env.CS_ROOT ? path.resolve(process.env.CS_ROOT) : process.cwd(), 'data');
-  return path.join(base, 'run-cache');
+  return path.join(cacheBase(), 'run-cache');
+}
+
+function checkCacheRoot() {
+  if (['0', 'false', 'no', 'off'].includes(String(process.env.CS_CHECK_CACHE || '').trim().toLowerCase())) return null;
+  return path.join(cacheBase(), 'check-cache');
 }
 
 function statIdentity(p) {
@@ -53,7 +62,7 @@ function cacheKey({ language, entryPath, compileArgs, compilerPath, files }) {
   return h.digest('hex').slice(0, 32);
 }
 
-async function runCacheEvict(root) {
+async function evictCacheDir(root, maxBytes) {
   let entries;
   try {
     entries = await fsp.readdir(root);
@@ -70,14 +79,49 @@ async function runCacheEvict(root) {
       total += st.size;
     } catch { /* raced with another eviction */ }
   }
-  if (total <= RUN_CACHE_MAX_BYTES) return;
+  if (total <= maxBytes) return;
   stats.sort((a, b) => a.mtime - b.mtime); // LRU: oldest first
   for (const e of stats) {
-    if (total <= RUN_CACHE_MAX_BYTES) break;
+    if (total <= maxBytes) break;
     try {
       await fsp.rm(path.join(root, e.name), { force: true });
       total -= e.size;
     } catch { /* ignore */ }
+  }
+}
+
+const runCacheEvict = (root) => evictCacheDir(root, RUN_CACHE_MAX_BYTES);
+
+/** sha256 over every input that can change the check verdict — same scheme
+ *  as the run cache: language, entry path, the checker binary identity and
+ *  the whole workspace snapshot (a checker reads sibling `mod` files too). */
+function checkKey({ language, entryPath, checkerIdentity, files }) {
+  const h = crypto.createHash('sha256');
+  h.update('cs-check-cache-v1\n');
+  h.update(`${language}\n${entryPath}\n${checkerIdentity}\n`);
+  for (const p of Object.keys(files).sort()) {
+    h.update(`${p}\n${String(files[p] ?? '')}\n\u0000`);
+  }
+  return h.digest('hex').slice(0, 32);
+}
+
+async function cacheStoreJson(file, obj) {
+  try {
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    await fsp.writeFile(tmp, JSON.stringify(obj));
+    await fsp.rename(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function cacheReadJson(file) {
+  try {
+    return JSON.parse(await fsp.readFile(file, 'utf8'));
+  } catch {
+    return null;
   }
 }
 
@@ -161,6 +205,15 @@ function resolveBin(name) {
   return out;
 }
 
+/** Identity of the binary a syntax check will run (feeds the cache key so a
+ *  toolchain upgrade invalidates stored verdicts — the ccache trick). */
+function checkerIdentity(language) {
+  if (language === 'python') return `${resolvePython()}|${statIdentity(resolvePython())}`;
+  if (language === 'rust') return `${resolveRustc()}|${statIdentity(resolveRustc())}`;
+  const node = resolveBin('node');
+  return `${node}|${statIdentity(node)}`;
+}
+
 // Languages the sandbox can actually run, with the command needed per entry.
 const LANGS = {
   javascript: { exts: ['js', 'mjs', 'cjs'], kind: 'interpreted', cmd: (f) => ['node', [f]] },
@@ -232,9 +285,16 @@ export async function runCode({ language, path: entryPath, files }) {
         });
         cacheFile = path.join(root, key);
         try {
-          await fsp.copyFile(cacheFile, path.join(dir, bin));
+          // copy to a sibling then rename: the executed inode is brand-new,
+          // so a concurrently-exec'd binary can never carry a stale write
+          // handle (spawn ETXTBSY under burst concurrency)
+          await fsp.copyFile(cacheFile, path.join(dir, `${bin}.tmp`));
+          await fsp.rename(path.join(dir, `${bin}.tmp`), path.join(dir, bin));
           cached = true;
-        } catch { /* cache miss — compile below */ }
+        } catch {
+          await fsp.rm(path.join(dir, `${bin}.tmp`), { force: true }).catch(() => {});
+          /* cache miss — compile below */
+        }
       }
       if (!cached) {
         const c1 = await spawnCapture(cc, cargs, { cwd: dir, timeoutMs: TIMEOUT_MS });
@@ -261,6 +321,9 @@ export async function runCode({ language, path: entryPath, files }) {
           } catch { /* cache is best-effort */ }
         }
       }
+      // a successful compile (fresh or cached binary) proves the entry is
+      // clean — the Problems panel reuses this verdict for free
+      rememberRunnable({ language, entryPath, files: fileMap });
       const binCmd = IS_WIN ? path.join(dir, bin) : `./${bin}`;
       res = await spawnCapture(binCmd, [], { cwd: dir, timeoutMs: TIMEOUT_MS });
     } else if (def.kind === 'java-missing-jdk') {
@@ -270,6 +333,11 @@ export async function runCode({ language, path: entryPath, files }) {
     } else {
       const [cmd, args] = def.cmd(relArg);
       res = await spawnCapture(cmd, args, { cwd: dir, timeoutMs: TIMEOUT_MS });
+      // an interpreted program that ran to completion parsed fine — that
+      // IS a clean check of the same inputs
+      if (!res.timedOut && res.code === 0) {
+        rememberRunnable({ language, entryPath, files: fileMap });
+      }
     }
 
     const output = (res.stdout + (res.stderr ? `\n${res.stderr}` : '')).slice(0, MAX_OUTPUT).trim();
@@ -315,18 +383,13 @@ function killTree(child) {
 
 function spawnCapture(cmd, args, { cwd, timeoutMs }) {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, {
-      cwd,
-      env: buildChildEnv(cwd),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: !IS_WIN, // own process group on Unix so we can kill the whole tree
-      windowsHide: true,
-    });
     const outChunks = [];
     const errChunks = [];
     let outBytes = 0;
     let errBytes = 0;
     let done = false;
+    let timer = null;
+    let child = null;
     const push = (chunks, d, current) => {
       if (current >= MAX_OUTPUT) return current;
       const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
@@ -338,8 +401,6 @@ function spawnCapture(cmd, args, { cwd, timeoutMs }) {
       chunks.push(buf);
       return current + buf.length;
     };
-    child.stdout.on('data', (d) => { outBytes = push(outChunks, d, outBytes); });
-    child.stderr.on('data', (d) => { errBytes = push(errChunks, d, errBytes); });
     const finish = (code, timedOut) => {
       if (done) return;
       done = true;
@@ -351,16 +412,40 @@ function spawnCapture(cmd, args, { cwd, timeoutMs }) {
         stderr: Buffer.concat(errChunks).toString('utf8'),
       });
     };
-    const timer = setTimeout(() => {
-      killTree(child);
-      finish(null, true);
-    }, timeoutMs);
-    timer.unref?.();
-    child.on('error', (e) => {
-      errBytes = push(errChunks, Buffer.from(`\n[sandbox] ${e.message}`), errBytes);
-      finish(-1, false);
-    });
-    child.on('close', (code) => finish(code, false));
+    const start = (attempt) => {
+      try {
+        child = spawn(cmd, args, {
+          cwd,
+          env: buildChildEnv(cwd),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: !IS_WIN, // own process group on Unix so we can kill the whole tree
+          windowsHide: true,
+        });
+      } catch (e) {
+        // Linux ETXTBSY: the freshly materialised binary still has a write
+        // handle closing — transient, so retry briefly before failing
+        if (attempt < 5 && /ETXTBSY/.test(String(e?.message || ''))) {
+          setTimeout(() => start(attempt + 1), 25);
+          return;
+        }
+        errBytes = push(errChunks, Buffer.from(`\n[sandbox] ${e.message}`), errBytes);
+        finish(-1, false);
+        return;
+      }
+      timer = setTimeout(() => {
+        killTree(child);
+        finish(null, true);
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout.on('data', (d) => { outBytes = push(outChunks, d, outBytes); });
+      child.stderr.on('data', (d) => { errBytes = push(errChunks, d, errBytes); });
+      child.on('error', (e) => {
+        errBytes = push(errChunks, Buffer.from(`\n[sandbox] ${e.message}`), errBytes);
+        finish(-1, false);
+      });
+      child.on('close', (code) => finish(code, false));
+    };
+    start(0);
   });
 }
 
@@ -375,13 +460,28 @@ function safeJoin(root, p) {
 }
 
 // Syntax checking (IDE "Problems" feature): node --check / py_compile / rustc,
-// never executes user code, 5s timeout.
-export async function checkSyntax({ path: entryPath, files }) {
+// never executes user code, 5s timeout. The verdict is cached on every input
+// that can change it (language, entry, checker identity, whole snapshot), so
+// repeat checks — F8 again, check-all passes, and especially the auto-check
+// right after an unchanged run — skip the compiler entirely. Set
+// CS_CHECK_CACHE=0 to disable.
+export async function checkSyntax({ path: entryPath, files, fresh }) {
   const language = languageFor(entryPath);
   if (language !== 'python' && language !== 'javascript' && language !== 'rust') return { problems: [] };
+  const identity = checkerIdentity(language);
+  const fileMap = files && typeof files === 'object' ? files : {};
+  const root = fresh ? null : checkCacheRoot();
+  let cacheFile = null;
+  if (root) {
+    const key = checkKey({ language, entryPath, checkerIdentity: identity, files: fileMap });
+    cacheFile = path.join(root, key);
+    const hit = await cacheReadJson(cacheFile);
+    if (hit && Array.isArray(hit.problems)) {
+      return { problems: hit.problems, exitCode: hit.exitCode, cached: true };
+    }
+  }
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cs-check-'));
   try {
-    const fileMap = files && typeof files === 'object' ? files : {};
     const entry = safeJoin(dir, entryPath);
     if (!entry) return { problems: [] };
     // materialise the whole snapshot: rustc resolves `mod` files at compile
@@ -440,8 +540,36 @@ export async function checkSyntax({ path: entryPath, files }) {
         message: (message || 'Syntax error').slice(0, 200),
       });
     }
-    return { problems, exitCode: res.code };
+    const verdict = { problems, exitCode: res.code };
+    // store the verdict for the next identical check. Non-deterministic
+    // outcomes (timeout, spawn failure) are never stored.
+    if (cacheFile && !res.timedOut && res.code !== null && res.code !== -1) {
+      if (await cacheStoreJson(cacheFile, verdict)) {
+        evictCacheDir(path.dirname(cacheFile), CHECK_CACHE_MAX_BYTES).catch(() => {});
+      }
+    }
+    return { problems, exitCode: res.code, cached: false };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * Called by runCode after a run PROVED the entry compiles/parses: a
+ * successful run implies a clean check of the same inputs (a strictly
+ * harder test than the checker performs), so the Problems panel gets its
+ * verdict for free instead of paying a second compiler invocation right
+ * after every run. Best-effort, fire-and-forget.
+ */
+export function rememberRunnable({ language, entryPath, files }) {
+  if (language !== 'python' && language !== 'javascript' && language !== 'rust') return;
+  const root = checkCacheRoot();
+  if (!root) return;
+  const fileMap = files && typeof files === 'object' ? files : {};
+  const key = checkKey({ language, entryPath, checkerIdentity: checkerIdentity(language), files: fileMap });
+  cacheStoreJson(path.join(root, key), { problems: [], exitCode: 0 })
+    .then((stored) => {
+      if (stored) evictCacheDir(root, CHECK_CACHE_MAX_BYTES).catch(() => {});
+    })
+    .catch(() => {});
 }

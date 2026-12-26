@@ -345,11 +345,12 @@ async fn api_check(
         return err_json(StatusCode::NOT_FOUND, "file not found");
     }
     let snapshot = room.files_snapshot();
+    let fresh = b.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
     let _permit = match app.run_sem.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "runner busy"),
     };
-    let result = check_syntax(&path, &snapshot).await;
+    let result = check_syntax(&path, &snapshot, fresh).await;
     drop(_permit);
     Json(result).into_response()
 }
@@ -376,19 +377,24 @@ async fn api_check_all(
         .take(30)
         .collect();
     let snapshot = room.files_snapshot();
+    let fresh = b.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
     let _permit = match app.run_sem.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "runner busy"),
     };
     let mut problems = Vec::new();
+    let mut cached_count = 0u32;
     for p in &files {
-        let r = check_syntax(p, &snapshot).await;
+        let r = check_syntax(p, &snapshot, fresh).await;
+        if r.get("cached").and_then(|x| x.as_bool()).unwrap_or(false) {
+            cached_count += 1;
+        }
         if let Some(list) = r.get("problems").and_then(|x| x.as_array()) {
             problems.extend(list.iter().cloned());
         }
     }
     drop(_permit);
-    Json(json!({ "problems": problems, "checked": files.len() })).into_response()
+    Json(json!({ "problems": problems, "checked": files.len(), "cachedCount": cached_count })).into_response()
 }
 
 async fn api_checkpoint(
