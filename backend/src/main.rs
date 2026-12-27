@@ -93,17 +93,27 @@ async fn main() {
         );
     }
 
-    let serve_dir = tower_http::services::ServeDir::new(&out_dir)
-        .append_index_html_on_directories(true);
-
-    // Static-asset fast path (two big wins for repeat visits):
+    // Static-asset fast path (three big wins for repeat visits):
     // 1. gzip/brotli compression — the Next.js static export ships hundreds of
     //    KB of JS/CSS; with Accept-Encoding the transfer drops ~70–80%.
     //    Scoped to the static service only, so WebSocket upgrades and the
     //    /api JSON routes are untouched.
-    // 2. `/_next/static/**` filenames are content-hashed by Next.js, so they
+    // 2. Precompressed variants (`export-build.mjs` writes file.br/file.gz
+    //    next to every compressible asset at build time): with an
+    //    Accept-Encoding match, ServeDir streams the stored .br/.gz bytes
+    //    directly instead of re-compressing per request (the nginx
+    //    gzip_static design). Compression CPU per static request drops from
+    //    ~7-8 ms (330 KB chunk, brotli q5) to ~0, and build-time brotli q9
+    //    is also smaller on the wire than the on-the-fly default.
+    //    CompressionLayer still covers anything without a variant and skips
+    //    responses that already carry Content-Encoding.
+    // 3. `/_next/static/**` filenames are content-hashed by Next.js, so they
     //    are immutable forever — `max-age=31536000, immutable` lets returning
     //    clients skip revalidation entirely (also set by Node/next dev).
+    let serve_dir = tower_http::services::ServeDir::new(&out_dir)
+        .append_index_html_on_directories(true)
+        .precompressed_br()
+        .precompressed_gzip();
     let static_stack = tower::ServiceBuilder::new()
         .layer(tower_http::compression::CompressionLayer::new())
         .service(serve_dir);
@@ -120,6 +130,7 @@ async fn main() {
         ))
         .layer(axum::middleware::from_fn(security_headers_mw))
         .layer(axum::middleware::from_fn(static_cache_mw))
+        .layer(axum::middleware::from_fn(static_vary_mw))
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), port))
@@ -215,6 +226,25 @@ async fn static_cache_mw(req: Request, next: Next) -> Response {
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
+    }
+    res
+}
+
+/// Content negotiation: every static response can depend on the request's
+/// Accept-Encoding (CompressionLayer + precompressed .br/.gz variants), so
+/// caches between us and the client must key on that header. tower-http
+/// appends `Vary: Accept-Encoding` when IT compresses a response but not
+/// when ServeDir streams a precompressed variant, so set it here for
+/// non-API responses when absent.
+async fn static_vary_mw(req: Request, next: Next) -> Response {
+    let is_static = matches!(req.method(), &Method::GET | &Method::HEAD)
+        && !req.uri().path().starts_with("/api/")
+        && req.uri().path() != "/ws";
+    let mut res = next.run(req).await;
+    if is_static && res.status().is_success() {
+        res.headers_mut()
+            .entry(header::VARY)
+            .or_insert(HeaderValue::from_static("Accept-Encoding"));
     }
     res
 }
