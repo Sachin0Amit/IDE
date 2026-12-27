@@ -247,5 +247,57 @@ ok('empty query yields no chunks and a hint', (de.data?.chunks || []).length ===
 
 console.log(`RAGDIGEST ${digestOf(dq.data)} ${digestOf(dw.data)}`);
 
+// ---------- snapshot-keyed index cache (both backends behave the same) ----------
+// buildIndex is deterministic on the workspace snapshot, so /api/ai/rag
+// memoises it behind a sha256 of the covered file set: a repeat call on an
+// unchanged workspace is a cache hit with an identical ranked set, any edit
+// produces a different key (a stale index can never be served), fresh=1
+// recomputes and must return the same ranking as the cached answer.
+const cacheRoom = `rag-cache-${SUFFIX}`;
+const c3 = connect(cacheRoom, 'rag-seed-3');
+await new Promise((r) => { c3.ws.once('open', r); setTimeout(r, 3000); });
+const hello3 = await (async () => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < 8000) {
+    if (c3.hello) return true;
+    await sleep(100);
+  }
+  return false;
+})();
+ok('cache-room client handshake', hello3);
+seedFile(c3, 'sieve.py', SIEVE);
+seedFile(c3, 'cache-a.py', fillerFile('filler-cache-a', ['alpha', 'registry', 'payload']));
+seedFile(c3, 'cache-b.py', fillerFile('filler-cache-b', ['beta', 'formatter', 'record']));
+await waitForFiles(cacheRoom, ['sieve.py', 'cache-a.py', 'cache-b.py']);
+
+const k1 = await rag(cacheRoom, 'prime sieve');
+const k2 = await rag(cacheRoom, 'prime sieve');
+ok('repeat compose on an unchanged workspace hits the index cache',
+  k1.data?.stats?.cached === false && k2.data?.stats?.cached === true,
+  `first=${k1.data?.stats?.cached} second=${k2.data?.stats?.cached}`);
+ok('cache hit returns the identical ranked set', digestOf(k1.data) === digestOf(k2.data),
+  `${digestOf(k1.data)} vs ${digestOf(k2.data)}`);
+ok('cache hit is reported in the stage trace', (k2.data?.stats?.stages?.[0]?.detail || '').includes('(cache hit)'),
+  JSON.stringify(k2.data?.stats?.stages?.[0]));
+
+seedFile(c3, 'sieve.py', SIEVE + '\n# cache invalidation probe\n');
+await sleep(400); // let the edit reach the server doc before re-composing
+const k3 = await rag(cacheRoom, 'prime sieve');
+ok('workspace edit invalidates the cached index', k3.data?.stats?.cached === false,
+  `cached=${k3.data?.stats?.cached}`);
+const k4 = await rag(cacheRoom, 'prime sieve');
+ok('re-index is cached again after the edit',
+  k4.data?.stats?.cached === true && digestOf(k3.data) === digestOf(k4.data),
+  `cached=${k4.data?.stats?.cached} ${digestOf(k3.data)} vs ${digestOf(k4.data)}`);
+
+const kf = await rag(cacheRoom, 'prime sieve', { fresh: '1' });
+ok('fresh=1 recomputes but returns the same ranking as the cached answer',
+  kf.data?.stats?.cached === false && digestOf(kf.data) === digestOf(k4.data),
+  `cached=${kf.data?.stats?.cached} ${digestOf(kf.data)} vs ${digestOf(k4.data)}`);
+
+ok('small workspaces stay outside the index cache (no index built)',
+  rs.data?.stats?.cached === false, JSON.stringify(rs.data?.stats));
+c3.ws.close();
+
 console.log(`\nrag: ${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

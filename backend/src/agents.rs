@@ -485,6 +485,7 @@ impl AgentCtx {
             if active.is_empty() { None } else { Some(active.as_str()) },
             None,
             "hyper",
+            false,
         );
         if !rag.small {
             self.status(&format!(
@@ -1219,6 +1220,7 @@ pub async fn legacy_agent_turn(room: Arc<Room>, hub: Arc<AiHub>, message: String
         if active.is_empty() { None } else { Some(active.as_str()) },
         None,
         "hyper",
+        false,
     );
     if !rag.small {
         room.broadcast_json(

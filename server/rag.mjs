@@ -38,6 +38,8 @@
 // Mirrored in backend/src/rag.rs.
 // ============================================================
 
+import crypto from 'node:crypto';
+
 const K1 = 1.2;
 const B = 0.75;
 const PATH_BOOST = 3;
@@ -71,6 +73,51 @@ const RELATIVE_FLOOR = 0.3;
 const EXPAND_TERMS = 4;
 const EXPAND_WEIGHT = 0.45;
 const COMPRESS_MAX_CHARS = 1600;
+
+// ---- snapshot-keyed index cache (identical in backend/src/rag.rs) ----
+// buildIndex is deterministic on the file snapshot, but AI paths compose a
+// context on EVERY request (agent turns, /api/ai/rag) and re-chunk + re-index
+// the whole workspace each time even when nothing changed. The cache keys the
+// built index on a sha256 digest of the exact file set the index covers
+// (sorted paths truncated to MAX_FILES, same set buildIndex walks), so any
+// edit produces a different key and a stale index can never be served.
+// CS_RAG_CACHE=0 disables; CS_RAG_CACHE_MAX bounds entries (LRU, default 8).
+const RAG_CACHE_MAX = (() => {
+  if (process.env.CS_RAG_CACHE === '0') return 0;
+  const n = Number.parseInt(process.env.CS_RAG_CACHE_MAX ?? '8', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 8;
+})();
+const indexCache = new Map(); // digest -> built index (Map order = LRU order)
+
+/** sha256 over the exact file set the index covers (sorted, MAX_FILES cap). */
+function filesDigest(paths, files) {
+  const h = crypto.createHash('sha256');
+  for (const p of paths) {
+    h.update(p);
+    h.update('\u0000');
+    h.update(String(files[p]));
+    h.update('\u0001');
+  }
+  return h.digest('hex');
+}
+
+/** Build or reuse the index for a snapshot; returns { index, cached }. */
+function getIndex(paths, files, fresh = false) {
+  if (RAG_CACHE_MAX <= 0) return { index: buildIndex(files), cached: false };
+  const key = filesDigest(paths, files);
+  if (!fresh) {
+    const hit = indexCache.get(key);
+    if (hit) {
+      indexCache.delete(key);
+      indexCache.set(key, hit); // refresh LRU position
+      return { index: hit, cached: true };
+    }
+  }
+  const index = buildIndex(files);
+  indexCache.set(key, index);
+  while (indexCache.size > RAG_CACHE_MAX) indexCache.delete(indexCache.keys().next().value);
+  return { index, cached: false };
+}
 
 /** ASCII-alphanumeric runs of length >= 2 from the lowercased input. */
 export function tokenize(text) {
@@ -742,13 +789,13 @@ export function baselineRetrieve(index, query, { topK = DEFAULT_TOP_K } = {}) {
  * Compose the AI context for a request.
  * @param {Record<string,string>} files path -> text snapshot of the workspace
  * @param {string} query the request text (message/task, optionally + active file)
- * @param {{activeFile?:string|null, topK?:number, pipeline?:'hyper'|'bm25'}} opts
+ * @param {{activeFile?:string|null, topK?:number, pipeline?:'hyper'|'bm25', fresh?:boolean}} opts
  */
-export function composeContext(files, query, { activeFile = null, topK, pipeline = 'hyper' } = {}) {
+export function composeContext(files, query, { activeFile = null, topK, pipeline = 'hyper', fresh = false } = {}) {
   const started = Date.now();
   const paths = Object.keys(files).sort().slice(0, MAX_FILES);
   if (paths.length === 0) {
-    return { context: '(empty workspace)', chunks: [], small: false, stats: { files: 0, indexed: 0, retrieved: 0, ms: Date.now() - started }, stages: [] };
+    return { context: '(empty workspace)', chunks: [], small: false, stats: { files: 0, indexed: 0, retrieved: 0, cached: false, ms: Date.now() - started }, stages: [] };
   }
   const totalChars = Object.values(files).reduce((n, t) => n + String(t).length, 0);
 
@@ -764,13 +811,13 @@ export function composeContext(files, query, { activeFile = null, topK, pipeline
       context: `Workspace files:\n${parts.join('\n\n')}`,
       chunks: [],
       small: true,
-      stats: { files: paths.length, indexed: 0, retrieved: parts.length, ms: Date.now() - started },
+      stats: { files: paths.length, indexed: 0, retrieved: parts.length, cached: false, ms: Date.now() - started },
       stages: [],
     };
   }
 
   const t0 = Date.now();
-  const index = buildIndex(files);
+  const { index, cached } = getIndex(paths, files, fresh);
   const tIndex = Date.now() - t0;
   const k = Math.max(1, Math.min(topK ?? DEFAULT_TOP_K, MAX_TOP_K));
   const useHyper = pipeline !== 'bm25';
@@ -832,13 +879,14 @@ export function composeContext(files, query, { activeFile = null, topK, pipeline
       files: paths.length,
       indexed: index.n,
       retrieved: final.length,
+      cached,
       ms: Date.now() - started,
       pipeline: useHyper ? 'hyper' : 'bm25',
       coverage: Number(coverage.toFixed(3)),
       confidence: Number((useHyper ? result.confidence : 0).toFixed(3)),
       expandedTerms: exp.associations,
       stages: [
-        { name: 'index', ms: tIndex, detail: `${index.n} chunks, ${index.defChunks.size} symbols, ${index.ngIdf.size} n-grams` },
+        { name: 'index', ms: tIndex, detail: `${index.n} chunks, ${index.defChunks.size} symbols, ${index.ngIdf.size} n-grams${cached ? ' (cache hit)' : ''}` },
         { name: 'retrieve', ms: tRetrieve, detail: useHyper ? `hybrid fusion over ${result.expanded} candidates` : 'bm25 only' },
         { name: 'compress', ms: tCompress, detail: `${picked.filter((p) => p.compressed).length}/${picked.length} chunks compressed` },
       ],

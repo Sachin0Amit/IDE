@@ -20,7 +20,9 @@
 // pipeline.
 // ============================================================
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const K1: f64 = 1.2;
@@ -56,6 +58,86 @@ const RELATIVE_FLOOR: f64 = 0.3;
 const EXPAND_TERMS: usize = 4;
 const EXPAND_WEIGHT: f64 = 0.45;
 const COMPRESS_MAX_CHARS: usize = 1600;
+
+// ---- snapshot-keyed index cache (identical in server/rag.mjs) ----
+// build_index is deterministic on the file snapshot, but AI paths compose a
+// context on EVERY request (agent turns, /api/ai/rag) and re-chunk + re-index
+// the whole workspace each time even when nothing changed. The cache keys the
+// built index on a sha256 digest of the exact file set the index covers
+// (sorted paths truncated to MAX_FILES, the same set build_index walks), so
+// any edit produces a different key and a stale index can never be served.
+// CS_RAG_CACHE=0 disables; CS_RAG_CACHE_MAX bounds entries (LRU, default 8).
+static RAG_CACHE_MAX: OnceLock<usize> = OnceLock::new();
+
+fn rag_cache_max() -> usize {
+    *RAG_CACHE_MAX.get_or_init(|| {
+        if std::env::var("CS_RAG_CACHE").ok().as_deref() == Some("0") {
+            0
+        } else {
+            std::env::var("CS_RAG_CACHE_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8)
+        }
+    })
+}
+
+static INDEX_CACHE: OnceLock<Mutex<IndexLru>> = OnceLock::new();
+
+struct IndexLru {
+    map: HashMap<String, Arc<RagIndex>>,
+    order: VecDeque<String>,
+}
+
+/// sha256 over the exact file set the index covers (sorted, MAX_FILES cap).
+fn files_digest(files: &BTreeMap<String, String>) -> String {
+    let mut h = Sha256::new();
+    for (i, (p, t)) in files.iter().enumerate() {
+        if i >= MAX_FILES {
+            break;
+        }
+        h.update(p.as_bytes());
+        h.update(b"\0");
+        h.update(t.as_bytes());
+        h.update(b"\x01");
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// Build or reuse the index for a snapshot; returns (index, cache_hit).
+fn cached_index(files: &BTreeMap<String, String>, fresh: bool) -> (Arc<RagIndex>, bool) {
+    let max = rag_cache_max();
+    if max == 0 {
+        return (Arc::new(build_index(files)), false);
+    }
+    let key = files_digest(files);
+    let cache = INDEX_CACHE.get_or_init(|| {
+        Mutex::new(IndexLru {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    });
+    let mut lru = cache.lock().unwrap();
+    if !fresh {
+        if let Some(idx) = lru.map.get(&key) {
+            let idx = idx.clone();
+            if let Some(pos) = lru.order.iter().position(|k| k == &key) {
+                lru.order.remove(pos);
+                lru.order.push_back(key);
+            }
+            return (idx, true);
+        }
+    }
+    let idx = Arc::new(build_index(files));
+    lru.map.insert(key.clone(), idx.clone());
+    lru.order.push_back(key);
+    while lru.order.len() > max {
+        if let Some(old) = lru.order.pop_front() {
+            lru.map.remove(&old);
+        }
+    }
+    (idx, false)
+}
 
 fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
@@ -1060,6 +1142,7 @@ pub struct RagStats {
     pub files: usize,
     pub indexed: usize,
     pub retrieved: usize,
+    pub cached: bool,
     pub ms: u128,
     pub pipeline: &'static str,
     pub coverage: f64,
@@ -1082,6 +1165,7 @@ pub fn compose_context(
     active_file: Option<&str>,
     top_k: Option<usize>,
     pipeline: &str,
+    fresh: bool,
 ) -> RagContext {
     let started = Instant::now();
     let paths: Vec<&String> = files.keys().take(MAX_FILES).collect();
@@ -1094,6 +1178,7 @@ pub fn compose_context(
                 files: 0,
                 indexed: 0,
                 retrieved: 0,
+                cached: false,
                 ms: started.elapsed().as_millis(),
                 pipeline: "hyper",
                 coverage: 0.0,
@@ -1123,6 +1208,7 @@ pub fn compose_context(
                 files: paths.len(),
                 indexed: 0,
                 retrieved: parts.len(),
+                cached: false,
                 ms: started.elapsed().as_millis(),
                 pipeline: "hyper",
                 coverage: 0.0,
@@ -1134,7 +1220,7 @@ pub fn compose_context(
     }
 
     let t0 = Instant::now();
-    let index = build_index(files);
+    let (index, index_cached) = cached_index(files, fresh);
     let t_index = t0.elapsed().as_millis();
     let k = top_k.unwrap_or(DEFAULT_TOP_K).clamp(1, MAX_TOP_K);
     let use_hyper = pipeline != "bm25";
@@ -1269,6 +1355,7 @@ pub fn compose_context(
             files: paths.len(),
             indexed: index.n,
             retrieved: retrieved_count,
+            cached: index_cached,
             ms: started.elapsed().as_millis(),
             pipeline: if use_hyper { "hyper" } else { "bm25" },
             coverage: (coverage * 1000.0).round() / 1000.0,
@@ -1279,10 +1366,11 @@ pub fn compose_context(
                     name: "index",
                     ms: t_index,
                     detail: format!(
-                        "{} chunks, {} symbols, {} n-grams",
+                        "{} chunks, {} symbols, {} n-grams{}",
                         index.n,
                         index.def_chunks.len(),
-                        index.ng_idf.len()
+                        index.ng_idf.len(),
+                        if index_cached { " (cache hit)" } else { "" }
                     ),
                 },
                 StageStat {

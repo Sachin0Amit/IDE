@@ -794,6 +794,7 @@ async fn ai_rag_get(
         if active.is_empty() { None } else { Some(active.as_str()) },
         top_k,
         &pipeline,
+        q.get("fresh").map(|v| v == "1" || v == "true").unwrap_or(false),
     );
     let chunks: Vec<Value> = rag
         .chunks
@@ -819,6 +820,7 @@ async fn ai_rag_get(
             "files": rag.stats.files,
             "indexed": rag.stats.indexed,
             "retrieved": rag.stats.retrieved,
+            "cached": rag.stats.cached,
             "ms": rag.stats.ms,
             "pipeline": rag.stats.pipeline,
             "coverage": rag.stats.coverage,
