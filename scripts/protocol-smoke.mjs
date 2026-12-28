@@ -1,7 +1,8 @@
 // Protocol smoke test for the CloudStudio backend: two real Yjs clients
 // (using the same libraries the browser uses) connect over WebSocket and
 // verify CRDT convergence, presence, chat, voice signalling, the
-// stale-struct guard, the sandboxed runner (rust), auth and optionally agents.
+// stale-struct guard, the sandboxed runner (rust), auth, precompressed
+// static serving and optionally agents.
 //
 // Sign-in is an optional identity, not a feature gate: guests hold full
 // write access. This test exercises BOTH paths — a signed-in session
@@ -12,6 +13,11 @@
 //   node scripts/protocol-smoke.mjs            # assumes the server on :3000
 //   node scripts/protocol-smoke.mjs --with-ai  # also run live AI agent checks
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import * as Y from 'yjs';
 import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protocols/awareness.js';
@@ -21,6 +27,7 @@ const WS_URL = process.env.SMOKE_WS || 'ws://127.0.0.1:3000/ws';
 const ROOM = 'smoke-' + Math.random().toString(36).slice(2, 8);
 const WITH_AI = process.argv.includes('--with-ai');
 const FETCH_TIMEOUT_MS = 30_000;
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 let passed = 0;
 let failed = 0;
@@ -306,6 +313,64 @@ async function main() {
   ok('agents roster endpoint works', Array.isArray(roster.data?.agents));
   await api('/api/demo', { room: ROOM, on: false }, COOKIE);
   ok('demo bots stopped', (await api(`/api/demo?room=${ROOM}`)).data?.active === false);
+
+  console.log('\n[14] static assets (precompressed, immutable, traversal-safe)');
+  // Raw http GET — undici/fetch transparently decompresses and would hide
+  // the wire bytes and Content-Encoding.
+  const rawGet = (urlPath, headers = {}, method = 'GET') => new Promise((resolve, reject) => {
+    const req = http.request(HTTP + urlPath, { headers, method, timeout: 10000 }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout ' + urlPath)));
+    req.on('error', reject);
+    req.end();
+  });
+  // The Node backend serves the classic build dir, the Rust backend serves
+  // the static export — both carry the same hashed chunk names.
+  const chunkDir = [
+    path.join(REPO_ROOT, '.next', 'static', 'chunks'),
+    path.join(REPO_ROOT, 'out', '_next', 'static', 'chunks'),
+  ].find((d) => fs.existsSync(d));
+  if (!chunkDir) {
+    console.log('  skipped (no built static assets found)');
+  } else {
+    const jsFiles = fs.readdirSync(chunkDir).filter((f) => f.endsWith('.js'))
+      .map((f) => path.join(chunkDir, f))
+      .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+    const staticPath = '/_next/static/chunks/' + path.basename(jsFiles[0]);
+    const identity = await rawGet(staticPath);
+    ok('static identity 200', identity.status === 200 && identity.buf.length > 1000, String(identity.status));
+    const br = await rawGet(staticPath, { 'Accept-Encoding': 'br' });
+    ok('brotli variant served', br.status === 200 && br.headers['content-encoding'] === 'br',
+      `enc=${br.headers['content-encoding'] || 'none'} bytes=${br.buf.length}`);
+    ok('brotli bytes decompress to identity', br.headers['content-encoding'] === 'br' &&
+      zlib.brotliDecompressSync(br.buf).equals(identity.buf));
+    ok('brotli wire smaller than identity', br.buf.length < identity.buf.length / 2);
+    const gz = await rawGet(staticPath, { 'Accept-Encoding': 'gzip' });
+    ok('gzip variant decompresses to identity', gz.headers['content-encoding'] === 'gzip' &&
+      zlib.gunzipSync(gz.buf).equals(identity.buf));
+    ok('Vary: Accept-Encoding on static', String(br.headers.vary || '').toLowerCase().includes('accept-encoding'),
+      `vary=${br.headers.vary}`);
+    ok('immutable cache-control on static', String(br.headers['cache-control'] || '').includes('immutable'),
+      `cc=${br.headers['cache-control']}`);
+    const head = await rawGet(staticPath, { 'Accept-Encoding': 'br' }, 'HEAD');
+    ok('static HEAD answered without body', head.status === 200 && head.buf.length === 0);
+    const trav = await rawGet('/_next/static/../package.json');
+    ok('static path traversal blocked', trav.status !== 200 || !trav.buf.toString().includes('"name"'),
+      String(trav.status));
+    const missing = await rawGet('/_next/static/chunks/definitely-missing.js');
+    ok('missing static asset 404s', missing.status === 404, String(missing.status));
+    // Both backends may differ on ETag (tower-http precompressed serves none);
+    // the invariant asserted here: whenever an ETag exists, INM must revalidate.
+    if (identity.headers.etag) {
+      const notMod = await rawGet(staticPath, { 'If-None-Match': identity.headers.etag });
+      ok('If-None-Match revalidates to 304', notMod.status === 304, String(notMod.status));
+    } else if (serverKind === 'node') {
+      ok('node static emits ETag', false, 'no etag header on identity response');
+    }
+  }
 
   alice.ws.close();
   bob.ws.close();
