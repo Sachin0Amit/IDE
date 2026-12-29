@@ -687,20 +687,27 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 
 function evictIdleRooms() {
   if (rooms.size < MAX_ROOMS) return;
-  const idle = [];
-  for (const [k, r] of rooms) {
-    if (r.conns.size === 0 && r.bots.size === 0 && r.agents.size === 0 && !r.bridge && r.approvals.size === 0) {
-      idle.push([k, r]);
+  // Evict oldest-idle rooms until under the cap: one allocation-free O(n)
+  // min-scan per eviction (mirrors backend/src/state.rs) replaces the old
+  // collect-everything + full sort of all idle rooms.
+  while (rooms.size >= MAX_ROOMS) {
+    let oldestKey = null;
+    let oldestRoom = null;
+    let oldestTs = Infinity;
+    for (const [k, r] of rooms) {
+      if (r.conns.size !== 0 || r.bots.size !== 0 || r.agents.size !== 0 || r.bridge || r.approvals.size !== 0) continue;
+      if (r.lastActivity < oldestTs) {
+        oldestTs = r.lastActivity;
+        oldestKey = k;
+        oldestRoom = r;
+      }
     }
-  }
-  idle.sort((a, b) => a[1].lastActivity - b[1].lastActivity);
-  for (const [k, r] of idle) {
-    if (rooms.size < MAX_ROOMS) break;
-    if (r.aiTimer) { clearTimeout(r.aiTimer); r.aiTimer = null; }
-    r.flushLog(); // keep every staged event before the room goes away
-    try { r.awareness.destroy(); } catch { /* ignore */ }
-    try { r.doc.destroy(); } catch { /* ignore */ }
-    rooms.delete(k);
+    if (!oldestKey) break;
+    if (oldestRoom.aiTimer) { clearTimeout(oldestRoom.aiTimer); oldestRoom.aiTimer = null; }
+    oldestRoom.flushLog(); // keep every staged event before the room goes away
+    try { oldestRoom.awareness.destroy(); } catch { /* ignore */ }
+    try { oldestRoom.doc.destroy(); } catch { /* ignore */ }
+    rooms.delete(oldestKey);
   }
 }
 

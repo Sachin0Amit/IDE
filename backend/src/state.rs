@@ -23,6 +23,10 @@ pub struct AppState {
     pub started: Instant,
     rate: Mutex<HashMap<IpAddr, VecDeque<u64>>>,
     ws_slots: Mutex<HashMap<IpAddr, usize>>,
+    /// Serializes cold room creation (JSONL parse + replay) on its own mutex
+    /// — never on the registry write lock, so loading a large room's history
+    /// cannot stall unrelated room traffic.
+    creating: Mutex<()>,
 }
 
 const RATE_LIMIT: usize = 240; // requests per window per IP
@@ -46,6 +50,7 @@ impl AppState {
             started: Instant::now(),
             rate: Mutex::new(HashMap::new()),
             ws_slots: Mutex::new(HashMap::new()),
+            creating: Mutex::new(()),
         })
     }
 
@@ -62,31 +67,68 @@ impl AppState {
                 return Ok(room.clone());
             }
         }
-        let mut rooms = self.rooms.write().unwrap();
-        if let Some(room) = rooms.get(&name) {
-            room.touch();
-            return Ok(room.clone());
-        }
-        if rooms.len() >= MAX_CACHED_ROOMS {
-            let mut idle: Vec<(u64, String)> = rooms
-                .iter()
-                .filter(|(_, r)| r.is_idle())
-                .map(|(k, r)| (r.last_touch(), k.clone()))
-                .collect();
-            idle.sort_by_key(|(ts, _)| *ts);
-            for (_, k) in idle {
-                if rooms.len() < MAX_CACHED_ROOMS {
-                    break;
-                }
-                rooms.remove(&k);
+        // Cold path. Room::create parses and replays the room's whole JSONL
+        // history — under the registry write lock that used to block every
+        // other get_room for the entire load. Creation is serialized on its
+        // own mutex instead (same concurrency between creators as before)
+        // while the registry itself stays open for reads.
+        let _creating = self.creating.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut rooms = self.rooms.write().unwrap();
+            if let Some(room) = rooms.get(&name) {
+                room.touch();
+                return Ok(room.clone());
+            }
+            if rooms.len() >= MAX_CACHED_ROOMS {
+                Self::evict_oldest_idle(&mut rooms);
+            }
+            if rooms.len() >= MAX_CACHED_ROOMS {
+                return Err("too many active rooms".into());
             }
         }
-        if rooms.len() >= MAX_CACHED_ROOMS {
-            return Err("too many active rooms".into());
-        }
         let room = Room::create(&name, &self.data_dir)?;
+        let mut rooms = self.rooms.write().unwrap();
+        if let Some(existing) = rooms.get(&name) {
+            // A concurrent creation won the race while we were loading.
+            existing.touch();
+            return Ok(existing.clone());
+        }
+        if rooms.len() >= MAX_CACHED_ROOMS {
+            Self::evict_oldest_idle(&mut rooms);
+            if rooms.len() >= MAX_CACHED_ROOMS {
+                return Err("too many active rooms".into());
+            }
+        }
         rooms.insert(name, room.clone());
         Ok(room)
+    }
+
+    /// Evict oldest-idle rooms until under the cap: one allocation-free O(n)
+    /// min-scan per eviction (repeated at most a few times) replaces the old
+    /// collect-everything + full sort of all idle rooms.
+    fn evict_oldest_idle(rooms: &mut HashMap<String, Arc<Room>>) {
+        while rooms.len() >= MAX_CACHED_ROOMS {
+            let mut oldest: Option<(u64, String)> = None;
+            for (k, r) in rooms.iter() {
+                if !r.is_idle() {
+                    continue;
+                }
+                let ts = r.last_touch();
+                let pick = match &oldest {
+                    Some((best, _)) => ts < *best,
+                    None => true,
+                };
+                if pick {
+                    oldest = Some((ts, k.clone()));
+                }
+            }
+            match oldest {
+                Some((_, k)) => {
+                    rooms.remove(&k);
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn room_count(&self) -> usize {
