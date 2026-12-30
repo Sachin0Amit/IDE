@@ -437,7 +437,16 @@ async fn api_replay(
         app,
         q.get("room").map(|v| v.as_str()).unwrap_or("studio")
     );
-    Json(json!({ "events": room.replay_events(), "count": room.log_len() })).into_response()
+    let (body, hit) = room.replay_response();
+    let cache_hdr = if hit { "hit" } else { "miss" };
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (HeaderName::from_static("x-replay-cache"), cache_hdr),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn api_replay_state(

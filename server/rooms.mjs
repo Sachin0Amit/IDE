@@ -120,6 +120,8 @@ export class Room {
     this.logPath = path.join(DATA_DIR, `${sanitize(name)}.jsonl`);
     // group-commit: staged log lines awaiting the coalescing flusher
     this.pending = [];
+    // memoised /api/replay body, keyed on the log length (see replayResponse)
+    this.replayCache = null;
     this.load();
     // attach the update handler BEFORE seeding so the seed itself is persisted
     this.doc.on('update', (update, origin) => {
@@ -157,6 +159,9 @@ export class Room {
     this.lastActivity = Date.now();
     const e = { id: this.nextId++, ts: Date.now(), ...entry };
     this.log.push(e);
+    // the log changed: drop the memoised replay body now (the key would
+    // reject it anyway, and this releases the memory immediately)
+    this.replayCache = null;
     // group-commit: stage the serialized line; the flusher coalesces the
     // window's events into one append write (checkpoints, workspace
     // materialisation and eviction force-flush straight away).
@@ -302,6 +307,23 @@ export class Room {
       label: e.label || null, text: e.type === 'chat' ? e.text : null,
       role: e.role || null, path: e.path || null, tool: e.tool || null,
     }));
+  }
+
+  // Memoised /api/replay response: the event projection plus its JSON
+  // serialization is roughly half of a big-room replay request (~60-90 ms
+  // at 15k events), and repeat opens of an unchanged room must not pay it
+  // again. Cache-aside keyed on the log length — every append clears the
+  // entry, so a stale body can never be served. Returns the body plus
+  // whether it was served from the cache.
+  replayResponse() {
+    const n = this.log.length;
+    if (this.replayCache) {
+      if (this.replayCache.n === n) return { body: this.replayCache.body, hit: true };
+      this.replayCache = null; // log changed since the cached snapshot
+    }
+    const body = JSON.stringify({ events: this.replayEvents(), count: n });
+    this.replayCache = { n, body };
+    return { body, hit: false };
   }
 
   stateAtIndex(index) {

@@ -103,6 +103,10 @@ pub struct Room {
     ai_gen: AtomicU64,
     last_touch: AtomicU64,
     pub workspace: PathBuf,
+    // Memoised /api/replay response body, keyed on the log length. Every
+    // append_log invalidates and drops the entry, so a stale body can never
+    // be served and the memory is released as soon as the room changes.
+    replay_cache: Mutex<Option<(usize, axum::body::Bytes)>>,
 }
 
 /// Project templates, shared with the Node backend: both servers read the
@@ -302,6 +306,7 @@ impl Room {
             legacy_lock: tokio::sync::Mutex::new(()),
             ai_gen: AtomicU64::new(0),
             last_touch: AtomicU64::new(now_ms()),
+            replay_cache: Mutex::new(None),
             workspace: data_dir.join("workspaces").join(name),
         };
 
@@ -604,6 +609,9 @@ impl Room {
         }
         log.push(entry.clone());
         drop(log);
+        // the log changed: drop the memoised replay body now (the key would
+        // reject it anyway, and this releases the memory immediately)
+        *self.replay_cache.lock().unwrap() = None;
         // group-commit: stage the serialized line; the background flusher
         // coalesces the window's events into one append write (and the
         // durability moments force-flush straight away).
@@ -730,8 +738,9 @@ impl Room {
         e
     }
 
-    pub fn replay_events(&self) -> Vec<Value> {
-        let log = self.log.lock().unwrap();
+    /// The per-event projection the Replay panel renders (no payloads —
+    /// file bodies and CRDT updates stay out of the wire).
+    fn project_events(log: &[Value]) -> Vec<Value> {
         log.iter()
             .map(|e| {
                 let ty = e.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -748,6 +757,34 @@ impl Room {
                 })
             })
             .collect()
+    }
+
+    /// Memoised /api/replay response: the event projection plus its JSON
+    /// serialization is roughly half of a big-room replay request (~60-90 ms
+    /// at 15k events), and repeat opens of an unchanged room must not pay it
+    /// again. Cache-aside keyed on the log length — every append changes the
+    /// key (and drops the entry outright), so a stale body can never be
+    /// served. Returns the body plus whether it was served from the cache.
+    pub fn replay_response(&self) -> (axum::body::Bytes, bool) {
+        {
+            let cache = self.replay_cache.lock().unwrap();
+            if let Some((n, body)) = cache.as_ref() {
+                if *n == self.log_len() {
+                    return (body.clone(), true);
+                }
+            }
+        }
+        let (n, events) = {
+            let log = self.log.lock().unwrap();
+            let n = log.len();
+            let events = Self::project_events(&log);
+            (n, events)
+        };
+        let text = serde_json::to_string(&json!({ "events": events, "count": n }))
+            .unwrap_or_else(|_| format!("{{\"count\":{}}}", n));
+        let body = axum::body::Bytes::from(text);
+        *self.replay_cache.lock().unwrap() = Some((n, body.clone()));
+        (body, false)
     }
 
     pub fn state_at_index(&self, index: u64) -> Value {

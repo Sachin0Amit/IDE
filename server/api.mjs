@@ -187,7 +187,8 @@ export async function handleApi(req, res, url) {
     }
     if (route === 'GET /api/replay') {
       const room = getRoom(url.searchParams.get('room'));
-      return json(res, 200, { events: room.replayEvents(), count: room.log.length });
+      const { body, hit } = room.replayResponse();
+      return rawJson(res, 200, body, { 'X-Replay-Cache': hit ? 'hit' : 'miss' });
     }
     if (route === 'GET /api/replay/state') {
       const room = getRoom(url.searchParams.get('room'));
@@ -395,6 +396,14 @@ function json(res, status, obj) {
   if (res.headersSent || res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(obj));
+}
+
+// A pre-serialized JSON body (used when the body is already cached as a
+// string — serialization is exactly what we want to skip).
+function rawJson(res, status, body, extraHeaders) {
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
+  res.end(body);
 }
 
 function readBody(req) {
