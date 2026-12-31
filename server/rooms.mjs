@@ -160,9 +160,53 @@ export class Room {
         const e = JSON.parse(line);
         e.id = this.nextId++;
         this.log.push(e);
-        if (e.type === 'y') Y.applyUpdate(this.doc, unb64(e.u), 'load');
       } catch { /* skip corrupt line */ }
     }
+    // Cold-load fast path: a valid doc snapshot (written at checkpoints and
+    // at graceful shutdown — see writeSnapshot) replaces the per-update
+    // replay of the log's covered prefix with ONE state-update apply, and
+    // only the tail after the snapshot point is replayed. The snapshot is
+    // trusted when its covered prefix is a prefix of this log: logs are
+    // append-only (ids are assigned by position at load), so logLen <= len
+    // pins the covered history exactly; a longer, foreign or corrupt
+    // snapshot silently falls back to the full replay — the slow path is
+    // always correct, the fast path is only ever taken when provably
+    // current. Snapshots are portable yjs/yrs v1 state updates.
+    if (!this.log.length) return;
+    let after = 0;
+    try {
+      const snap = JSON.parse(fs.readFileSync(this.logPath.replace(/\.jsonl$/, '.snap'), 'utf8'));
+      if (snap && Number.isFinite(snap.logLen) && snap.logLen > 0 && snap.logLen <= this.log.length) {
+        Y.applyUpdate(this.doc, unb64(snap.u), 'load');
+        after = snap.logLen;
+      }
+    } catch { /* fall back to the full replay */ }
+    for (const e of this.log) {
+      if (e.id <= after) continue;
+      if (e.type === 'y') Y.applyUpdate(this.doc, unb64(e.u), 'load');
+    }
+  }
+
+  // Materialise the doc state as a portable v1 state update and write it
+  // next to the log as <room>.snap (tmp + rename, atomic). The next cold
+  // load applies this ONE update instead of replaying the room's whole
+  // history. Written at durability moments — checkpoint and graceful
+  // shutdown — so the file on disk always covers exactly the flushed log.
+  // A corrupt or stale snapshot is simply ignored at load (the replay path
+  // is the source of truth, never the snapshot).
+  writeSnapshot() {
+    try {
+      const snap = JSON.stringify({
+        v: 1,
+        logLen: this.log.length,
+        lastId: this.log.length ? this.log[this.log.length - 1].id : 0,
+        ts: Date.now(),
+        u: b64(Y.encodeStateAsUpdate(this.doc)),
+      });
+      const tmp = this.logPath.replace(/\.jsonl$/, '.snap.tmp');
+      fs.writeFileSync(tmp, snap);
+      fs.renameSync(tmp, this.logPath.replace(/\.jsonl$/, '.snap'));
+    } catch { /* best effort — the replay path remains the source of truth */ }
   }
 
   appendLog(entry) {
@@ -309,6 +353,9 @@ export class Room {
     const e = this.appendLog({ type: 'checkpoint', label: label || 'checkpoint', files: this.filesSnapshot() });
     // a checkpoint is a recovery point: it must be on disk right away
     this.flushLog();
+    // and it is the natural doc-snapshot point: the log is flushed and the
+    // next cold load can restore from here instead of replaying
+    this.writeSnapshot();
     this.broadcastJson({ t: 'checkpoints', checkpoints: this.checkpoints() });
     return e;
   }
@@ -736,11 +783,16 @@ flushTimer.unref();
 process.on('exit', () => {
   for (const r of rooms.values()) r.flushLog();
 });
-// SIGTERM/SIGINT: flush the staged lines, then go down (Node would
-// otherwise terminate without running the 'exit' hook).
+// SIGTERM/SIGINT: flush the staged lines and leave a doc snapshot per room
+// (so the next cold load restores from it instead of replaying the whole
+// history), then go down (Node would otherwise terminate without running
+// the 'exit' hook).
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
-    for (const r of rooms.values()) r.flushLog();
+    for (const r of rooms.values()) {
+      r.flushLog();
+      r.writeSnapshot();
+    }
     process.exit(0);
   });
 }

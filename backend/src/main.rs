@@ -152,9 +152,12 @@ async fn main() {
     .await
     .expect("server error");
 
-    // graceful shutdown: keep every staged log line before the process ends
+    // graceful shutdown: keep every staged log line before the process ends,
+    // and leave a doc snapshot per room so the next cold load restores from
+    // it instead of replaying the whole history
     for room in app.rooms.read().unwrap().values() {
         room.flush_log();
+        room.write_snapshot();
     }
 }
 

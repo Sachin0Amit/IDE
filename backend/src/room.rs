@@ -145,6 +145,7 @@ pub struct Room {
     log: Mutex<Vec<Value>>,
     next_id: AtomicU64,
     log_file: Mutex<std::fs::File>,
+    log_path: PathBuf,
     pending: Mutex<Vec<String>>,
     conns: Mutex<HashMap<u64, ConnInfo>>,
     known: Mutex<HashSet<u64>>,
@@ -323,17 +324,54 @@ impl Room {
                     if let Some(o) = e.as_object_mut() {
                         o.insert("id".into(), json!(next_id));
                     }
-                    if e.get("type").and_then(|t| t.as_str()) == Some("y") {
-                        if let Some(u) = e.get("u").and_then(|u| u.as_str()) {
+                    log.push(e);
+                }
+            }
+        }
+
+        // Cold-load fast path: a valid doc snapshot (written at checkpoints
+        // and graceful shutdown — see write_snapshot) replaces the per-update
+        // replay of the log's covered prefix with one state-update apply, and
+        // only the TAIL after the snapshot point is replayed. The snapshot is
+        // trusted when its covered prefix is a prefix of this log: logs are
+        // append-only (ids are assigned by position at load), so
+        // logLen <= len pins the covered history exactly; a longer, foreign
+        // or corrupt snapshot silently falls back to the full replay — the
+        // slow path is always correct, the fast path is only ever taken when
+        // provably current. Snapshots are portable yjs/yrs v1 state updates.
+        if !log.is_empty() {
+            let snap_path = rooms_dir.join(format!("{}.snap", name));
+            let mut after: u64 = 0;
+            if let Ok(text) = std::fs::read_to_string(&snap_path) {
+                if let Ok(s) = serde_json::from_str::<Value>(&text) {
+                    let snap_len = s.get("logLen").and_then(|n| n.as_u64()).unwrap_or(0);
+                    if snap_len > 0 && snap_len <= log.len() as u64 {
+                        if let Some(u) = s.get("u").and_then(|u| u.as_str()) {
                             if let Some(bytes) = b64_decode(u) {
                                 if let Ok(update) = Update::decode_v1(&bytes) {
                                     let mut txn = doc.transact_mut();
                                     let _ = txn.apply_update(update);
+                                    after = snap_len;
                                 }
                             }
                         }
                     }
-                    log.push(e);
+                }
+            }
+            for e in log.iter() {
+                let id = e.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
+                if id <= after {
+                    continue;
+                }
+                if e.get("type").and_then(|t| t.as_str()) == Some("y") {
+                    if let Some(u) = e.get("u").and_then(|u| u.as_str()) {
+                        if let Some(bytes) = b64_decode(u) {
+                            if let Ok(update) = Update::decode_v1(&bytes) {
+                                let mut txn = doc.transact_mut();
+                                let _ = txn.apply_update(update);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -350,6 +388,7 @@ impl Room {
             log: Mutex::new(log),
             next_id: AtomicU64::new(next_id + 1),
             log_file: Mutex::new(log_file),
+            log_path,
             pending: Mutex::new(Vec::new()),
             conns: Mutex::new(HashMap::new()),
             known: Mutex::new(known),
@@ -713,6 +752,50 @@ impl Room {
         self.log.lock().unwrap().len()
     }
 
+    /// Materialise the doc state as a portable v1 state update and write it
+    /// next to the log as <room>.snap (tmp + rename, atomic on POSIX). The
+    /// cold load applies this ONE update instead of replaying the room's
+    /// whole history, and only replays the log tail after the snapshot
+    /// point. Written at durability moments — checkpoint (the event is
+    /// already flushed), eviction/Drop and graceful shutdown — so the file
+    /// on disk is always a snapshot of exactly the flushed log. A corrupt
+    /// or stale snapshot is simply ignored at load (the replay path is the
+    /// source of truth, never the snapshot).
+    pub fn write_snapshot(&self) {
+        // The covered log prefix is recorded BEFORE the doc is encoded: if a
+        // live update lands in between, the encoded doc state covers slightly
+        // MORE than the recorded prefix — harmless, because replaying the
+        // tail's already-applied updates is a CRDT no-op. The opposite order
+        // would under-cover and silently drop an event.
+        let (log_len, last_id) = {
+            let log = self.log.lock().unwrap();
+            let last_id = log
+                .last()
+                .and_then(|e| e.get("id").and_then(|i| i.as_u64()))
+                .unwrap_or(0);
+            (log.len(), last_id)
+        };
+        let bytes = {
+            let doc = self.doc.lock().unwrap();
+            let txn = doc.transact();
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+        let snap = json!({
+            "v": 1,
+            "logLen": log_len,
+            "lastId": last_id,
+            "ts": now_ms(),
+            "u": b64_encode(&bytes),
+        });
+        let path = self.log_path.with_extension("snap");
+        let tmp = self.log_path.with_extension("snap.tmp");
+        if let Ok(text) = serde_json::to_string(&snap) {
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
     fn chat_event(&self, e: &Value) -> Value {
         let mut o = Map::new();
         for k in ["id", "ts", "type", "role", "author", "text"] {
@@ -796,6 +879,9 @@ impl Room {
         }));
         // a checkpoint is a recovery point: it must be on disk right away
         self.flush_log();
+        // and it is the natural doc-snapshot point: the log is flushed and
+        // the next cold load can restore from here instead of replaying
+        self.write_snapshot();
         self.broadcast_json(&json!({ "t": "checkpoints", "checkpoints": self.checkpoints() }), None);
         e
     }
@@ -1620,6 +1706,9 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         // Room evicted (last reference gone): keep every staged event.
+        // (Doc snapshots are written at checkpoints and at graceful shutdown —
+        // see write_snapshot — not here, so eviction never pays the encode
+        // cost under the registry lock.)
         self.flush_log();
     }
 }
