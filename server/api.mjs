@@ -193,7 +193,8 @@ export async function handleApi(req, res, url) {
     if (route === 'GET /api/replay/state') {
       const room = getRoom(url.searchParams.get('room'));
       const index = Number(url.searchParams.get('index'));
-      return json(res, 200, { files: room.stateAtIndex(Number.isFinite(index) ? index : 0) });
+      const { files, hit } = room.stateAtIndex(Number.isFinite(index) ? index : 0);
+      return json(res, 200, { files }, { 'X-Replay-State-Cache': hit ? 'hit' : 'miss' });
     }
     if (route === 'GET /api/preview') {
       const room = getRoom(url.searchParams.get('room'));
@@ -392,9 +393,9 @@ function broadcastExec(room, p, r, actor) {
   });
 }
 
-function json(res, status, obj) {
+function json(res, status, obj, extraHeaders) {
   if (res.headersSent || res.destroyed) return;
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
   res.end(JSON.stringify(obj));
 }
 

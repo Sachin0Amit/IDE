@@ -21,7 +21,15 @@
 //   6. an append (checkpoint) invalidates: next replay is a miss with
 //      count+1 and a different body, and the checkpoint event is the tail;
 //   7. the new body re-memoises (miss then hit, identical);
-//   8. cached repeats are measurably faster than the first build.
+//   8. cached repeats are measurably faster than the first build;
+//   9. /api/replay/state cursor: first request is a miss with the files
+//      snapshot matching a client-side replay of the same log;
+//   10. same index again is a hit (X-Replay-State-Cache) and byte-identical;
+//   11. forward steps are incremental misses with the correct per-index text;
+//   12. an append invalidates the cursor: the same index rebuilds and the
+//       rebuilt body is byte-identical to the incremental one (equivalence);
+//   13. a backward request rebuilds to the correct earlier state;
+//   14. an 8-way parallel state burst is consistent.
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -64,6 +72,18 @@ async function postCheckpoint(label) {
   return { status: res.status, data };
 }
 
+async function getState(index) {
+  const t0 = Date.now();
+  const res = await fetch(`${HTTP}/api/replay/state?room=${encodeURIComponent(ROOM)}&index=${index}`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  const text = await res.text();
+  const ms = Date.now() - t0;
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* leave null */ }
+  return { status: res.status, ms, text, data, cache: (res.headers.get('x-replay-state-cache') || '').toLowerCase() };
+}
+
 // Build a realistic 15k-event room log on disk: real yjs CRDT deltas (so
 // the cold load actually replays them) plus chat/system traffic. The room
 // is created lazily by the server on the first request, so writing the
@@ -81,17 +101,26 @@ function seedLog(dir) {
     for (let i = 0; i < Y_EVENTS; i++) text.insert(text.length, 'x');
     const ts = Date.now();
     const lines = [];
+    const lineIsY = [];
     let chatEvery = Math.max(1, Math.floor(Y_EVENTS / CHAT_EVENTS));
     for (let i = 0; i < Y_EVENTS; i++) {
       lines.push(JSON.stringify({ type: 'y', actor: 'Seed', u: deltas[i], ts }));
+      lineIsY.push(true);
       if (i % chatEvery === 0) {
         lines.push(JSON.stringify({ type: 'chat', actor: 'SeedUser', text: `seed message ${i}`, ts }));
+        lineIsY.push(false);
       }
     }
     lines.push(JSON.stringify({ type: 'file', path: 'bench.rs', actor: 'SeedUser', ts }));
+    lineIsY.push(false);
     const file = path.join(dir, 'rooms', `${ROOM}.jsonl`);
     fs.writeFileSync(file, lines.join('\n') + '\n');
-    return { expected: lines.length, bytes: fs.statSync(file).size };
+    // y-event prefix counts by event id (ids are assigned 1..N in load
+    // order), so the suite can compute the expected bench.rs text at any
+    // replay index without trusting the server
+    const yCountAt = new Array(lines.length + 1).fill(0);
+    for (let j = 1; j <= lines.length; j++) yCountAt[j] = yCountAt[j - 1] + (lineIsY[j - 1] ? 1 : 0);
+    return { expected: lines.length, bytes: fs.statSync(file).size, yCountAt };
   });
 }
 
@@ -145,6 +174,41 @@ async function main() {
   ok('8-way parallel burst: all hits, all identical', burst.every((r) => r.status === 200 && r.cache === 'hit' && r.text === first.text),
     JSON.stringify(burst.map((r) => [r.status, r.cache, r.ms])));
 
+  // 9-11, 13-14. /api/replay/state cursor. The expected text at any index
+  // is computed from the seed's own y-event prefix counts, so every check
+  // is an independent replay-equivalence assertion, not a self-comparison.
+  // (deltas[0] is the files-map update, which adds no text — hence the -1.)
+  const mid = Math.floor(seed.expected / 2);
+  const expectText = (id) => 'x'.repeat(Math.max(0, seed.yCountAt[Math.max(0, Math.min(id, seed.yCountAt.length - 1))] - 1));
+  const s1 = await getState(mid);
+  ok('first state request is a miss (built now)', s1.status === 200 && s1.cache === 'miss',
+    JSON.stringify({ status: s1.status, cache: s1.cache }).slice(0, 120));
+  ok('state files match a client-side replay of the log',
+    s1.data?.files?.['bench.rs'] === expectText(mid) && Object.keys(s1.data?.files || {}).join() === 'bench.rs',
+    JSON.stringify({ keys: Object.keys(s1.data?.files || {}), len: s1.data?.files?.['bench.rs']?.length, want: expectText(mid).length }));
+  const s2 = await getState(mid);
+  ok('same index again is a hit, byte-identical', s2.cache === 'hit' && s2.text === s1.text,
+    JSON.stringify({ cache: s2.cache, same: s2.text === s1.text }));
+  console.log(`  measure  state miss ${s1.ms} ms vs hit ${s2.ms} ms`);
+  ok('state hit is measurably faster than the miss', s2.ms < s1.ms * 0.6,
+    JSON.stringify({ miss: s1.ms, hit: s2.ms }));
+  const f1 = await getState(mid + 1);
+  const f2 = await getState(mid + 2);
+  ok('forward steps are incremental misses with the correct per-index text',
+    f1.cache === 'miss' && f2.cache === 'miss'
+      && f1.data?.files?.['bench.rs'] === expectText(mid + 1)
+      && f2.data?.files?.['bench.rs'] === expectText(mid + 2),
+    JSON.stringify([f1.cache, f2.cache, f1.data?.files?.['bench.rs']?.length, f2.data?.files?.['bench.rs']?.length]));
+  const forwardText = f2.text;
+  const backState = await getState(mid - 500);
+  ok('backward request rebuilds to the correct earlier state',
+    backState.cache === 'miss' && backState.data?.files?.['bench.rs'] === expectText(mid - 500),
+    JSON.stringify({ cache: backState.cache, len: backState.data?.files?.['bench.rs']?.length }));
+  const sBurst = await Promise.all(Array.from({ length: 8 }, () => getState(mid - 500)));
+  ok('8-way parallel state burst: all 200, identical bodies',
+    sBurst.every((r) => r.status === 200 && r.text === backState.text),
+    JSON.stringify(sBurst.map((r) => [r.status, r.cache, r.ms])));
+
   // 6. append invalidates
   const cp = await postCheckpoint('replay-cache suite');
   ok('checkpoint appended', cp.status === 200 && Boolean(cp.data?.ok), JSON.stringify(cp.data).slice(0, 120));
@@ -154,6 +218,14 @@ async function main() {
   ok('post-append body differs and checkpoint is the tail event',
     after.text !== first.text && after.data?.events?.at(-1)?.type === 'checkpoint',
     JSON.stringify(after.data?.events?.at(-1)).slice(0, 140));
+
+  // 12. the same append invalidates the state cursor: the same index now
+  // rebuilds from scratch, and the rebuilt body must be byte-identical to
+  // the incremental pre-append body (incremental == full replay)
+  const sAfter = await getState(mid + 2);
+  ok('append invalidates the state cursor (rebuild equals the incremental body)',
+    sAfter.cache === 'miss' && sAfter.text === forwardText,
+    JSON.stringify({ cache: sAfter.cache, same: sAfter.text === forwardText }));
 
   // 7. re-memoise
   const again1 = await getReplay();

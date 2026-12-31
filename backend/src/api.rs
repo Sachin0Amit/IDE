@@ -462,12 +462,21 @@ async fn api_replay_state(
         .and_then(|i| i.parse::<u64>().ok())
         .unwrap_or(0);
     let room_for_task = room.clone();
-    let files = match tokio::task::spawn_blocking(move || room_for_task.state_at_index(index)).await
+    let (files, hit) = match tokio::task::spawn_blocking(move || room_for_task.state_at_index(index))
+        .await
     {
         Ok(f) => f,
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "replay worker failed"),
     };
-    Json(json!({ "files": files })).into_response()
+    let cache_hdr = if hit { "hit" } else { "miss" };
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (HeaderName::from_static("x-replay-state-cache"), HeaderValue::from_static(cache_hdr)),
+        ],
+        Json(json!({ "files": files })),
+    )
+        .into_response()
 }
 
 fn preview_headers() -> [(HeaderName, HeaderValue); 5] {

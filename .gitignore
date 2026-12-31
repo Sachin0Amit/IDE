@@ -45,3 +45,7 @@ src-tauri/gen/
 # macOS icon container: regenerated from the PNG set by build-desktop.mjs
 src-tauri/icons/icon.icns
 backend/data/
+
+# runtime compile/problem caches (written by the check-cache/run-cache suites)
+data/check-cache/
+data/run-cache/

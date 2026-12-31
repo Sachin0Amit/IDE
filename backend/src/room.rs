@@ -78,6 +78,64 @@ pub struct Approval {
     pub tx: oneshot::Sender<bool>,
 }
 
+/// Replay-state cursor for /api/replay/state. The Replay panel scrubs by
+/// event id, and every request used to replay the whole log from scratch
+/// (O(total updates) per scrub step). The cursor keeps the LAST materialised
+/// doc plus its files snapshot, so a forward request (index >= cursor index)
+/// applies only the updates in between — the classic incremental-replay
+/// optimisation, and what makes play-mode (index+1 every ~220 ms) linear
+/// instead of quadratic. Backward requests and any log change rebuild from
+/// scratch, and append_log drops the entry outright, so a stale state can
+/// never be served (same exactness argument as the replay-body cache).
+/// Memory: one doc per replayed room, released the moment the room changes.
+struct StateCache {
+    log_len: usize,
+    index: u64,
+    doc: Doc,
+    files: Value,
+}
+
+/// The `{ path: text }` snapshot of a replayed doc — the response shape of
+/// /api/replay/state on both backends.
+fn files_of_doc(doc: &Doc) -> Value {
+    let map = doc.get_or_insert_map("files");
+    let paths: Vec<String> = {
+        let txn = doc.transact();
+        map.keys(&txn).map(|k| k.to_string()).collect()
+    };
+    let mut out = Map::new();
+    for path in paths {
+        let text = doc.get_or_insert_text(format!("file:{}", path));
+        let txn = doc.transact();
+        out.insert(path, json!(text.get_string(&txn)));
+    }
+    Value::Object(out)
+}
+
+/// Decoded y-updates with `after < id <= upto` — the increment a forward
+/// replay request applies on top of the cursor (ids are strictly ascending
+/// in the log, so the scan stops at the first id past the window).
+fn collect_updates(log: &[Value], after: u64, upto: u64) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for e in log {
+        let id = e.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
+        if id <= after {
+            continue;
+        }
+        if id > upto {
+            break;
+        }
+        if e.get("type").and_then(|t| t.as_str()) == Some("y") {
+            if let Some(u) = e.get("u").and_then(|u| u.as_str()) {
+                if let Some(bytes) = b64_decode(u) {
+                    out.push(bytes);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub struct Room {
     pub name: String,
     pub doc: Mutex<Doc>,
@@ -107,6 +165,7 @@ pub struct Room {
     // append_log invalidates and drops the entry, so a stale body can never
     // be served and the memory is released as soon as the room changes.
     replay_cache: Mutex<Option<(usize, axum::body::Bytes)>>,
+    state_cache: Mutex<Option<StateCache>>,
 }
 
 /// Project templates, shared with the Node backend: both servers read the
@@ -307,6 +366,7 @@ impl Room {
             ai_gen: AtomicU64::new(0),
             last_touch: AtomicU64::new(now_ms()),
             replay_cache: Mutex::new(None),
+            state_cache: Mutex::new(None),
             workspace: data_dir.join("workspaces").join(name),
         };
 
@@ -612,6 +672,8 @@ impl Room {
         // the log changed: drop the memoised replay body now (the key would
         // reject it anyway, and this releases the memory immediately)
         *self.replay_cache.lock().unwrap() = None;
+        // ...and the replay-state cursor, whose doc is now behind the log
+        *self.state_cache.lock().unwrap() = None;
         // group-commit: stage the serialized line; the background flusher
         // coalesces the window's events into one append write (and the
         // durability moments force-flush straight away).
@@ -787,9 +849,44 @@ impl Room {
         (body, false)
     }
 
-    pub fn state_at_index(&self, index: u64) -> Value {
-        let doc = Doc::with_client_id(rand_doc_client_id());
+    /// Files snapshot at a replay index, with a per-room incremental cursor.
+    /// Returns the files plus whether the request was served without any
+    /// replay work (same index as the cursor). A forward request applies only
+    /// the updates between the cursor and the requested index; a backward
+    /// request or a log change rebuilds from scratch.
+    pub fn state_at_index(&self, index: u64) -> (Value, bool) {
+        // Fast path (same index again) and forward path (scrub/play moved
+        // ahead): served from the cursor under its lock. The log lock is only
+        // taken for the µs-scale update collection; lock order log -> cursor
+        // matches append_log (which releases the log before dropping the
+        // cursor), so the two can never deadlock.
         {
+            let mut cache = self.state_cache.lock().unwrap();
+            if let Some(c) = cache.as_mut() {
+                if c.log_len == self.log_len() && index >= c.index {
+                    if index > c.index {
+                        let updates = collect_updates(&self.log.lock().unwrap(), c.index, index);
+                        for bytes in updates {
+                            if let Ok(update) = Update::decode_v1(&bytes) {
+                                let mut txn = c.doc.transact_mut();
+                                let _ = txn.apply_update(update);
+                            }
+                        }
+                        c.index = index;
+                        c.files = files_of_doc(&c.doc);
+                        return (c.files.clone(), false);
+                    }
+                    return (c.files.clone(), true);
+                }
+            }
+        }
+        // Rebuild: fresh doc, replay every update up to the index, then
+        // remember the result as the new cursor. The old cursor is dropped
+        // FIRST so its doc is released before the new one is built (keeps
+        // the peak live set at one replay doc).
+        *self.state_cache.lock().unwrap() = None;
+        let doc = Doc::with_client_id(rand_doc_client_id());
+        let log_len = {
             let log = self.log.lock().unwrap();
             for e in log.iter() {
                 if e.get("id").and_then(|i| i.as_u64()).unwrap_or(0) > index {
@@ -806,19 +903,16 @@ impl Room {
                     }
                 }
             }
-        }
-        let map = doc.get_or_insert_map("files");
-        let paths: Vec<String> = {
-            let txn = doc.transact();
-            map.keys(&txn).map(|k| k.to_string()).collect()
+            log.len()
         };
-        let mut out = Map::new();
-        for path in paths {
-            let text = doc.get_or_insert_text(format!("file:{}", path));
-            let txn = doc.transact();
-            out.insert(path, json!(text.get_string(&txn)));
-        }
-        Value::Object(out)
+        let files = files_of_doc(&doc);
+        *self.state_cache.lock().unwrap() = Some(StateCache {
+            log_len,
+            index,
+            doc,
+            files: files.clone(),
+        });
+        (files, false)
     }
 
     // ---------- transport ----------

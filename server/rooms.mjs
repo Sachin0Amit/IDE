@@ -29,6 +29,14 @@ const FLUSH_BATCH_MAX = 64;
 const b64 = (buf) => Buffer.from(buf).toString('base64');
 const unb64 = (s) => new Uint8Array(Buffer.from(s, 'base64'));
 
+// The { path: text } snapshot of a replayed doc — the response shape of
+// /api/replay/state on both backends (mirrors files_of_doc in room.rs).
+function filesOfDoc(doc) {
+  const out = Object.create(null);
+  for (const p of doc.getMap('files').keys()) out[p] = doc.getText(`file:${p}`).toString();
+  return out;
+}
+
 function packBinary(prefix, payload) {
   const msg = new Uint8Array(payload.length + 1);
   msg[0] = prefix;
@@ -122,6 +130,8 @@ export class Room {
     this.pending = [];
     // memoised /api/replay body, keyed on the log length (see replayResponse)
     this.replayCache = null;
+    // replay-state cursor for /api/replay/state (see stateAtIndex)
+    this.stateCache = null;
     this.load();
     // attach the update handler BEFORE seeding so the seed itself is persisted
     this.doc.on('update', (update, origin) => {
@@ -162,6 +172,8 @@ export class Room {
     // the log changed: drop the memoised replay body now (the key would
     // reject it anyway, and this releases the memory immediately)
     this.replayCache = null;
+    // ...and the replay-state cursor, whose doc is now behind the log
+    this.stateCache = null;
     // group-commit: stage the serialized line; the flusher coalesces the
     // window's events into one append write (checkpoints, workspace
     // materialisation and eviction force-flush straight away).
@@ -326,15 +338,41 @@ export class Room {
     return { body, hit: false };
   }
 
+  // Files snapshot at a replay index, with a per-room incremental cursor —
+  // the exact mirror of backend/src/room.rs state_at_index. Returns the
+  // files plus whether the request was served without any replay work.
   stateAtIndex(index) {
+    const logLen = this.log.length;
+    const c = this.stateCache;
+    // Fast path (same index again) and forward path (scrub/play moved
+    // ahead): the cursor keeps the last materialised doc, so a forward
+    // request applies only the updates between the cursor and the index.
+    if (c && c.logLen === logLen && index >= c.index) {
+      if (index > c.index) {
+        for (const e of this.log) {
+          if (e.id <= c.index) continue;
+          if (e.id > index) break;
+          if (e.type === 'y') Y.applyUpdate(c.doc, unb64(e.u), 'replay');
+        }
+        c.index = index;
+        c.files = filesOfDoc(c.doc);
+        return { files: c.files, hit: false };
+      }
+      return { files: c.files, hit: true };
+    }
+    // Rebuild: fresh doc, replay every update up to the index, then
+    // remember the result as the new cursor. The old cursor is dropped
+    // FIRST so its doc is collectable while the new one is being built
+    // (keeps the peak live set at one replay doc).
+    this.stateCache = null;
     const doc = new Y.Doc();
     for (const e of this.log) {
       if (e.id > index) break;
       if (e.type === 'y') Y.applyUpdate(doc, unb64(e.u), 'replay');
     }
-    const out = Object.create(null);
-    for (const p of doc.getMap('files').keys()) out[p] = doc.getText(`file:${p}`).toString();
-    return out;
+    const files = filesOfDoc(doc);
+    this.stateCache = { logLen, index, doc, files };
+    return { files, hit: false };
   }
 
   // ---------- transport helpers ----------
