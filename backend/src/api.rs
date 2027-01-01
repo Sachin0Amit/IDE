@@ -81,8 +81,8 @@ fn err_json(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
 }
 
-fn room_for(app: &Arc<AppState>, raw: &str) -> Result<Arc<Room>, Response> {
-    app.get_room(raw).map_err(|e| {
+async fn room_for(app: &Arc<AppState>, raw: &str) -> Result<Arc<Room>, Response> {
+    app.get_room_async(raw).await.map_err(|e| {
         let status = if e.contains("too many") {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
@@ -94,7 +94,7 @@ fn room_for(app: &Arc<AppState>, raw: &str) -> Result<Arc<Room>, Response> {
 
 macro_rules! room_or {
     ($app:expr, $name:expr) => {
-        match room_for(&$app, $name) {
+        match room_for(&$app, $name).await {
             Ok(room) => room,
             Err(resp) => return resp,
         }

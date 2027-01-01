@@ -58,6 +58,30 @@ impl AppState {
         &self.ai
     }
 
+    /// Async entry point for request handlers. Hot path (registry hit) runs
+    /// inline; a cold open — the sync JSONL parse + history replay inside
+    /// Room::create — is offloaded to the blocking thread pool. Without the
+    /// offload, every concurrent cold open pins one tokio worker for the
+    /// whole load, and on a machine with few cores two or three simultaneous
+    /// opens can stall all live traffic (WS ingest, run checks) for tens of
+    /// milliseconds at a time. Cold opens stay serialized by the same
+    /// `creating` mutex; waiting creators now park on blocking threads
+    /// instead of occupying async workers.
+    pub async fn get_room_async(self: &Arc<Self>, raw: &str) -> Result<Arc<Room>, String> {
+        let name = sanitize_room(raw);
+        {
+            let rooms = self.rooms.read().unwrap();
+            if let Some(room) = rooms.get(&name) {
+                room.touch();
+                return Ok(room.clone());
+            }
+        }
+        let app = Arc::clone(self);
+        tokio::task::spawn_blocking(move || app.get_room(&name))
+            .await
+            .map_err(|e| format!("room loader failed: {e}"))?
+    }
+
     pub fn get_room(self: &Arc<Self>, raw: &str) -> Result<Arc<Room>, String> {
         let name = sanitize_room(raw);
         {
@@ -201,5 +225,38 @@ pub struct WsSlotGuard {
 impl Drop for WsSlotGuard {
     fn drop(&mut self) {
         self.app.release_ws_slot(self.ip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cs-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn get_room_async_offloads_cold_open_and_dedupes() {
+        let dir = temp_dir("cold");
+        let app = AppState::new(dir.clone(), PathBuf::from("."));
+        // First call goes through the blocking-pool cold path.
+        let room = app.get_room_async("unit-a").await.expect("cold open");
+        assert_eq!(room.name, "unit-a");
+        // Second call must hit the registry (same Arc) without recreating.
+        let again = app.get_room_async("unit-a").await.expect("warm hit");
+        assert!(Arc::ptr_eq(&room, &again));
+        // Concurrent cold opens of the same room dedupe to one instance.
+        let (r1, r2) = tokio::join!(
+            app.get_room_async("unit-b"),
+            app.get_room_async("unit-b")
+        );
+        let r1 = r1.expect("open b");
+        let r2 = r2.expect("open b again");
+        assert!(Arc::ptr_eq(&r1, &r2), "concurrent opens share one Room");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

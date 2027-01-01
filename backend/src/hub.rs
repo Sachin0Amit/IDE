@@ -76,7 +76,10 @@ pub async fn ws_route(
             return (StatusCode::TOO_MANY_REQUESTS, "too many sockets from this address").into_response();
         }
     };
-    let room = match app.get_room(q.get("room").map(|s| s.as_str()).unwrap_or("studio")) {
+    let room = match app
+        .get_room_async(q.get("room").map(|s| s.as_str()).unwrap_or("studio"))
+        .await
+    {
         Ok(r) => r,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
